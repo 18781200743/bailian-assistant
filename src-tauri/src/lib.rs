@@ -1123,6 +1123,7 @@ mod mac_click {
     use std::ffi::c_void;
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct CGPoint {
         x: f64,
         y: f64,
