@@ -495,6 +495,8 @@ struct AppData {
     features: FeaturesPayload,
     features_config: FeaturesConfig,
     gacha: GachaPayload,
+    gacha_progress_at: Option<Instant>,
+    gacha_progress_sig: String,
     fastfarm: FastFarmPayload,
     last_confirm_click: Option<Instant>,
 }
@@ -515,6 +517,8 @@ impl Default for AppState {
                 features: FeaturesPayload::default(),
                 features_config: FeaturesConfig::default(),
                 gacha: GachaPayload::default(),
+                gacha_progress_at: None,
+                gacha_progress_sig: String::new(),
                 fastfarm: FastFarmPayload::default(),
                 last_confirm_click: None,
             }),
@@ -556,6 +560,30 @@ fn emit_features(app: &AppHandle, status: &FeaturesPayload) {
 
 fn emit_gacha(app: &AppHandle, status: &GachaPayload) {
     let _ = app.emit_to(MAIN_LABEL, "gacha-state", status.clone());
+}
+
+fn gacha_progress_sig(payload: &GachaPayload) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}",
+        payload.running,
+        payload.stats.draws,
+        payload.stats.abandoned,
+        payload.stats.refreshes,
+        payload.stats.kept,
+        payload.action,
+        payload.error
+    )
+}
+
+fn store_gacha_report(data: &mut AppData, payload: GachaPayload) {
+    let sig = gacha_progress_sig(&payload);
+    if sig != data.gacha_progress_sig {
+        data.gacha_progress_sig = sig;
+        if payload.running {
+            data.gacha_progress_at = Some(Instant::now());
+        }
+    }
+    data.gacha = payload;
 }
 
 fn emit_fastfarm(app: &AppHandle, status: &FastFarmPayload) {
@@ -968,34 +996,123 @@ fn report_gacha(app: AppHandle, state: State<'_, AppState>, payload: GachaPayloa
         let Ok(mut data) = state.data.lock() else {
             return;
         };
-        data.gacha = payload;
+        store_gacha_report(&mut data, payload);
         data.gacha.clone()
     };
     emit_gacha(&app, &snapshot);
 }
 
+fn spawn_gacha_watchdog(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let mut snapshot = None;
+        {
+            let state = app.state::<AppState>();
+            let Ok(mut data) = state.data.lock() else {
+                break;
+            };
+            if !data.gacha.running {
+                break;
+            }
+            let stale = data
+                .gacha_progress_at
+                .map(|at| at.elapsed() > Duration::from_secs(20))
+                .unwrap_or(true);
+            if stale {
+                data.gacha.running = false;
+                data.gacha.error = "抽卡 20 秒没有进展，已自动停止".to_string();
+                data.gacha.stop_reason = data.gacha.error.clone();
+                data.gacha.action = data.gacha.error.clone();
+                data.gacha_progress_sig.clear();
+                data.gacha_progress_at = None;
+                snapshot = Some(data.gacha.clone());
+            }
+        }
+        if let Some(snap) = snapshot {
+            emit_gacha(&app, &snap);
+            if let Some(window) = app.get_webview_window(GAME_LABEL) {
+                let _ = window.eval(
+                    "try{window.__bailianGacha&&window.__bailianGacha.stop('抽卡无进展自动停止');}catch(e){}",
+                );
+            }
+            break;
+        }
+    });
+}
+
 #[tauri::command]
-fn gacha_start(app: AppHandle, opts: GachaStartOpts) -> Result<(), String> {
+fn gacha_start(app: AppHandle, state: State<'_, AppState>, opts: GachaStartOpts) -> Result<(), String> {
     let Some(window) = app.get_webview_window(GAME_LABEL) else {
         return Err("请先打开游戏窗口并进入酒馆/招募界面".to_string());
     };
     let Ok(json) = serde_json::to_string(&opts) else {
         return Err("抽卡参数无效".to_string());
     };
+    let snapshot = {
+        let Ok(mut data) = state.data.lock() else {
+            return Ok(());
+        };
+        data.gacha.running = true;
+        data.gacha.action = "开始抽卡…".to_string();
+        data.gacha.error.clear();
+        data.gacha.stop_reason.clear();
+        data.gacha_progress_sig.clear();
+        data.gacha_progress_at = Some(Instant::now());
+        data.gacha.clone()
+    };
+    emit_gacha(&app, &snapshot);
     let script = format!(
         "try{{window.__bailianGacha&&window.__bailianGacha.start({json});}}catch(e){{}}"
     );
-    window.eval(script).map_err(|error| error.to_string())
+    window.eval(script).map_err(|error| error.to_string())?;
+    spawn_gacha_watchdog(app.clone());
+    Ok(())
 }
 
 #[tauri::command]
-fn gacha_stop(app: AppHandle) -> Result<(), String> {
-    let Some(window) = app.get_webview_window(GAME_LABEL) else {
-        return Ok(());
+fn gacha_stop(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let snapshot = {
+        let Ok(mut data) = state.data.lock() else {
+            return Ok(());
+        };
+        data.gacha.running = false;
+        data.gacha.action = "已手动停止".to_string();
+        data.gacha.stop_reason = "已手动停止".to_string();
+        data.gacha.error.clear();
+        data.gacha_progress_sig.clear();
+        data.gacha_progress_at = None;
+        data.gacha.clone()
     };
-    window
-        .eval("try{window.__bailianGacha&&window.__bailianGacha.stop('已手动停止');}catch(e){}")
-        .map_err(|error| error.to_string())
+    emit_gacha(&app, &snapshot);
+    if let Some(window) = app.get_webview_window(GAME_LABEL) {
+        let _ = window.eval(
+            "try{window.__bailianGacha&&window.__bailianGacha.stop('已手动停止');}catch(e){}",
+        );
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn gacha_reset(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let snapshot = {
+        let Ok(mut data) = state.data.lock() else {
+            return Ok(());
+        };
+        data.gacha.running = false;
+        data.gacha.action = "已重置抽卡状态".to_string();
+        data.gacha.stop_reason = "已重置抽卡状态".to_string();
+        data.gacha.error.clear();
+        data.gacha_progress_sig.clear();
+        data.gacha_progress_at = None;
+        data.gacha.clone()
+    };
+    emit_gacha(&app, &snapshot);
+    if let Some(window) = app.get_webview_window(GAME_LABEL) {
+        let _ = window.eval(
+            "try{window.__bailianGacha&&window.__bailianGacha.reset();}catch(e){}",
+        );
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1211,7 +1328,7 @@ fn accept_title_state(app: &AppHandle, title: &str) {
             features_snapshot = Some(data.features.clone());
         }
         if let Some(gacha) = parsed.gacha {
-            data.gacha = sanitize_gacha(gacha);
+            store_gacha_report(&mut data, sanitize_gacha(gacha));
             gacha_snapshot = Some(data.gacha.clone());
         }
         if let Some(fastfarm) = parsed.fastfarm {
@@ -1437,6 +1554,7 @@ pub fn run() {
             report_gacha,
             gacha_start,
             gacha_stop,
+            gacha_reset,
             get_fastfarm_state,
             report_fastfarm,
             fastfarm_start,

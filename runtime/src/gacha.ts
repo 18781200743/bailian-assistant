@@ -763,6 +763,34 @@ function stopGacha(reason?: string): GachaPayload {
   return snapshot();
 }
 
+/** 强制重置：停止抽卡、清理游戏客户端的招募忙碌标记并刷新面板。 */
+function resetState(): GachaPayload {
+  stop("已重置抽卡状态");
+  state.busySince = 0;
+  state.refreshing = false;
+  state.waitKey = "";
+  state.waitUntil = 0;
+  state.waitSince = 0;
+  state.run += 1;
+  try {
+    const g = cfg();
+    const svc = service(g);
+    for (const key of g.busy || []) {
+      try {
+        if (typeof svc[key] === "boolean") svc[key] = false;
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    const view = findView(g);
+    if (view) refreshView(view, g);
+  } catch (_) {
+    /* ignore */
+  }
+  pushState(true);
+  return snapshot();
+}
+
 function heroList(): Array<{ id: number; name: string; quality: number }> {
   try {
     return heroes();
@@ -802,6 +830,7 @@ function bootstrap(): void {
     pool: poolInfo,
     start,
     stop: stopGacha,
+    reset: resetState,
     dispose: () => {
       state.running = false;
       if (state.timer) {

@@ -269,7 +269,7 @@ const gachaConfig = reactive<GachaConfig>({
   refresh: false,
   maxGreen: 0,
   maxBet: true,
-  alwaysAbandon: false,
+  alwaysAbandon: true,
 });
 const gachaError = ref("");
 const fastfarm = ref<FastFarmStatus>({
@@ -507,6 +507,15 @@ async function gachaStop(): Promise<void> {
   gachaError.value = "";
   try {
     await invoke("gacha_stop");
+  } catch (error) {
+    gachaError.value = String(error);
+  }
+}
+
+async function gachaReset(): Promise<void> {
+  gachaError.value = "";
+  try {
+    await invoke("gacha_reset");
   } catch (error) {
     gachaError.value = String(error);
   }
@@ -965,6 +974,7 @@ onUnmounted(() => {
           开始招募
         </button>
         <button v-else class="ghost" @click="gachaStop">停止</button>
+        <button class="ghost" :disabled="!status.gameOpen || busy" @click="gachaReset">重置状态</button>
       </div>
 
       <p v-if="gacha.candidates.length" class="hint">
