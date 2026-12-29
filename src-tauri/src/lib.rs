@@ -486,6 +486,19 @@ struct TitleState {
     fastfarm: Option<FastFarmPayload>,
 }
 
+/// 宿主主动从游戏页读取的运行时快照（不依赖页面 IPC 回传，macOS WKWebView 也稳定）。
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct RuntimeSnapshot {
+    injected: bool,
+    login: Option<LoginReport>,
+    revive: Option<RevivePayload>,
+    tools: Option<ToolsPayload>,
+    features: Option<FeaturesPayload>,
+    fastfarm: Option<FastFarmPayload>,
+    gacha: Option<GachaPayload>,
+}
+
 struct AppData {
     login: LoginStatus,
     revive: RevivePayload,
@@ -819,6 +832,7 @@ fn set_revive_config(
         let Ok(mut data) = state.data.lock() else {
             return RevivePayload::default();
         };
+        let prev_enabled = data.revive.enabled;
         data.revive_config = normalized.clone();
         // 先乐观更新界面，运行时随后会上报真实状态
         data.revive.enabled = normalized.enabled;
@@ -827,6 +841,13 @@ fn set_revive_config(
         data.revive.scan_ms = normalized.scan_ms;
         data.revive.memk_ms = normalized.memk_ms;
         data.revive.cooldown_ms = normalized.cooldown_ms;
+        if normalized.enabled && !prev_enabled {
+            data.revive.reason = "正在开启…".to_string();
+            data.revive.error.clear();
+        } else if !normalized.enabled {
+            data.revive.reason = "快速复活尚未开启".to_string();
+            data.revive.error.clear();
+        }
         data.revive.clone()
     };
     emit_revive(&app, &snapshot);
@@ -872,12 +893,26 @@ fn set_tools_config(
         let Ok(mut data) = state.data.lock() else {
             return ToolsPayload::default();
         };
+        let prev_fog = data.tools.fog.enabled;
+        let prev_tp = data.tools.click_tp.enabled;
         data.tools_config = ToolsConfig {
             fog_enabled: config.fog_enabled,
             click_tp_enabled: config.click_tp_enabled,
         };
         data.tools.fog.enabled = data.tools_config.fog_enabled;
         data.tools.click_tp.enabled = data.tools_config.click_tp_enabled;
+        if data.tools_config.fog_enabled && !prev_fog {
+            data.tools.fog.reason = "正在开启…".to_string();
+        } else if !data.tools_config.fog_enabled {
+            data.tools.fog.reason = "迷雾尚未解锁".to_string();
+        }
+        if data.tools_config.click_tp_enabled && !prev_tp {
+            data.tools.click_tp.reason = "正在开启…".to_string();
+            data.tools.click_tp.error.clear();
+        } else if !data.tools_config.click_tp_enabled {
+            data.tools.click_tp.reason = "鼠标瞬移已关闭".to_string();
+            data.tools.click_tp.error.clear();
+        }
         data.tools.clone()
     };
     emit_tools(&app, &snapshot);
@@ -951,6 +986,10 @@ fn set_features_config(
             },
             red_channels: config.red_channels.clone(),
         };
+        let prev_mob = data.features.map.mob.enabled;
+        let prev_boss = data.features.map.boss.enabled;
+        let prev_chest = data.features.chest.enabled;
+        let prev_red = data.features.red.enabled;
         data.features_config = normalized.clone();
         data.features.map.mob.enabled = normalized.mob_enabled;
         data.features.map.mob.seconds = normalized.mob_seconds;
@@ -960,6 +999,26 @@ fn set_features_config(
         data.features.red.enabled = normalized.red_enabled;
         data.features.red.gap_mode = normalized.red_gap.clone();
         data.features.red.channels = normalized.red_channels.clone();
+        if normalized.mob_enabled && !prev_mob {
+            data.features.map.mob.reason = "正在开启…".to_string();
+        } else if !normalized.mob_enabled {
+            data.features.map.mob.reason = "已关闭".to_string();
+        }
+        if normalized.boss_enabled && !prev_boss {
+            data.features.map.boss.reason = "正在开启…".to_string();
+        } else if !normalized.boss_enabled {
+            data.features.map.boss.reason = "已关闭".to_string();
+        }
+        if normalized.chest_enabled && !prev_chest {
+            data.features.chest.reason = "正在开启…".to_string();
+        } else if !normalized.chest_enabled {
+            data.features.chest.reason = "已关闭".to_string();
+        }
+        if normalized.red_enabled && !prev_red {
+            data.features.red.reason = "正在开启…".to_string();
+        } else if !normalized.red_enabled {
+            data.features.red.reason = "已关闭".to_string();
+        }
         data.features.clone()
     };
     emit_features(&app, &snapshot);
@@ -1002,51 +1061,181 @@ fn report_gacha(app: AppHandle, state: State<'_, AppState>, payload: GachaPayloa
     emit_gacha(&app, &snapshot);
 }
 
-/// 由宿主定时主动读取旧版抽卡脚本快照（等价旧版 Python 每 600ms 通过 CDP 轮询），
-/// 不依赖游戏页内定时器上报，窗口被遮挡/页面繁忙时界面统计也不会停。
-fn spawn_gacha_poller(app: AppHandle) {
+/// 在页面加载后兜底注入运行时（macOS WKWebView 若初始化脚本未生效时也能工作）。
+fn install_runtime_fallback(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(GAME_LABEL) {
+        let script = format!(
+            "if(!window.__bailianLoginBridge){{ {} }}",
+            build_init_script()
+        );
+        let _ = window.eval(script);
+    }
+}
+
+/// 宿主主动轮询运行时快照并按需推送配置，不依赖游戏页 IPC 回传（macOS 上更稳）。
+fn apply_runtime_snapshot(app: &AppHandle, snap: RuntimeSnapshot) {
+    let mut login_now = None;
+    let mut revive_now = None;
+    let mut tools_now = None;
+    let mut features_now = None;
+    let mut fastfarm_now = None;
+    let mut gacha_now = None;
+    {
+        let state = app.state::<AppState>();
+        let Ok(mut data) = state.data.lock() else {
+            return;
+        };
+        if let Some(login) = snap.login {
+            let before = serde_json::to_string(&data.login).unwrap_or_default();
+            apply_login_report(&mut data.login, login);
+            if serde_json::to_string(&data.login).unwrap_or_default() != before {
+                login_now = Some(data.login.clone());
+            }
+        }
+        if let Some(revive) = snap.revive {
+            let desired = sanitize_revive(revive);
+            if serde_json::to_string(&data.revive).unwrap_or_default()
+                != serde_json::to_string(&desired).unwrap_or_default()
+            {
+                data.revive = desired;
+                revive_now = Some(data.revive.clone());
+            }
+        }
+        if let Some(tools) = snap.tools {
+            let desired = sanitize_tools(tools);
+            if serde_json::to_string(&data.tools).unwrap_or_default()
+                != serde_json::to_string(&desired).unwrap_or_default()
+            {
+                data.tools = desired;
+                tools_now = Some(data.tools.clone());
+            }
+        }
+        if let Some(features) = snap.features {
+            let desired = sanitize_features(features);
+            if serde_json::to_string(&data.features).unwrap_or_default()
+                != serde_json::to_string(&desired).unwrap_or_default()
+            {
+                data.features = desired;
+                features_now = Some(data.features.clone());
+            }
+        }
+        if let Some(fastfarm) = snap.fastfarm {
+            let desired = sanitize_fastfarm(fastfarm);
+            if serde_json::to_string(&data.fastfarm).unwrap_or_default()
+                != serde_json::to_string(&desired).unwrap_or_default()
+            {
+                data.fastfarm = desired;
+                fastfarm_now = Some(data.fastfarm.clone());
+            }
+        }
+        if let Some(gacha) = snap.gacha {
+            let desired = sanitize_gacha(gacha);
+            let before = serde_json::to_string(&data.gacha).unwrap_or_default();
+            store_gacha_report(&mut data, desired);
+            if serde_json::to_string(&data.gacha).unwrap_or_default() != before {
+                gacha_now = Some(data.gacha.clone());
+            }
+        }
+    }
+    if let Some(snapshot) = login_now {
+        emit_login(app, &snapshot);
+    }
+    if let Some(snapshot) = revive_now {
+        emit_revive(app, &snapshot);
+        if let Some(point) = &snapshot.confirm_at {
+            maybe_click_confirm(app, point.x, point.y);
+        }
+    }
+    if let Some(snapshot) = tools_now {
+        emit_tools(app, &snapshot);
+    }
+    if let Some(snapshot) = features_now {
+        emit_features(app, &snapshot);
+    }
+    if let Some(snapshot) = fastfarm_now {
+        emit_fastfarm(app, &snapshot);
+    }
+    if let Some(snapshot) = gacha_now {
+        emit_gacha(app, &snapshot);
+    }
+}
+
+/// 宿主每 500ms 主动读取游戏页运行时快照（登录/复活/工具/地图/红包/抽卡/极速快乐），
+/// 页面 IPC 或标题回传不可用时界面状态仍然会更新；同时负责兜底注入运行时。
+fn spawn_runtime_poller(app: AppHandle) {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     let in_flight = Arc::new(AtomicBool::new(false));
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(600));
-        let Some(window) = app.get_webview_window(GAME_LABEL) else {
-            break;
-        };
-        if in_flight.swap(true, Ordering::SeqCst) {
-            continue;
-        }
-        let flag = in_flight.clone();
-        let app_cb = app.clone();
-        let js = "(function(){try{var g=window.__zzGacha;if(!g||typeof g.snapshot!=='function')return '';return JSON.stringify(g.snapshot());}catch(e){return '';}})()";
-        let result = window.eval_with_callback(js, move |result| {
-            flag.store(false, Ordering::SeqCst);
-            let raw = match serde_json::from_str::<serde_json::Value>(&result) {
-                Ok(serde_json::Value::String(text)) => text,
-                Ok(other) => other.to_string(),
-                Err(_) => result.clone(),
+    let injected = Arc::new(AtomicBool::new(false));
+    std::thread::spawn(move || {
+        let mut last_inject_attempt: Option<Instant> = None;
+        let mut configs_pushed = false;
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let Some(window) = app.get_webview_window(GAME_LABEL) else {
+                break;
             };
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed == "null" {
-                return;
+            if in_flight.swap(true, Ordering::SeqCst) {
+                continue;
             }
-            let Ok(snapshot) = serde_json::from_str::<GachaPayload>(trimmed) else {
-                return;
-            };
-            let payload = sanitize_gacha(snapshot);
-            let snap = {
-                let state = app_cb.state::<AppState>();
-                let Ok(mut data) = state.data.lock() else {
+            let flag = in_flight.clone();
+            let injected_cb = injected.clone();
+            let app_cb = app.clone();
+            let js = r#"(function(){try{
+              if(!window.__bailianFeatures || !window.__bailianRevive || !window.__bailianTools || !window.__zzGacha || !window.__bailianFastFarm){
+                return JSON.stringify({injected:false});
+              }
+              function snap(v){ try{ return v && typeof v.snapshot==='function' ? v.snapshot() : null; }catch(e){ return null; } }
+              return JSON.stringify({
+                injected: true,
+                login: window.__bailianLoginSnapshot || null,
+                revive: snap(window.__bailianRevive),
+                tools: snap(window.__bailianTools),
+                features: snap(window.__bailianFeatures),
+                fastfarm: snap(window.__bailianFastFarm),
+                gacha: snap(window.__zzGacha)
+              });
+            }catch(e){ return ''; }})()"#;
+            let result = window.eval_with_callback(js, move |result| {
+                flag.store(false, Ordering::SeqCst);
+                let raw = match serde_json::from_str::<serde_json::Value>(&result) {
+                    Ok(serde_json::Value::String(text)) => text,
+                    Ok(other) => other.to_string(),
+                    Err(_) => result.clone(),
+                };
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed == "null" {
+                    return;
+                }
+                let Ok(snapshot) = serde_json::from_str::<RuntimeSnapshot>(trimmed) else {
                     return;
                 };
-                // 宿主主动轮询时，如果游戏页里已经重新开始/停止，以页面状态为准
-                store_gacha_report(&mut data, payload);
-                data.gacha.clone()
-            };
-            emit_gacha(&app_cb, &snap);
-        });
-        if result.is_err() {
-            in_flight.store(false, Ordering::SeqCst);
+                injected_cb.store(snapshot.injected, Ordering::SeqCst);
+                if snapshot.injected {
+                    apply_runtime_snapshot(&app_cb, snapshot);
+                }
+            });
+            if result.is_err() {
+                in_flight.store(false, Ordering::SeqCst);
+            }
+            let is_injected = injected.load(Ordering::SeqCst);
+            if is_injected {
+                if !configs_pushed {
+                    push_revive_config(&app);
+                    push_tools_config(&app);
+                    push_features_config(&app);
+                    configs_pushed = true;
+                }
+            } else {
+                configs_pushed = false;
+                let due = last_inject_attempt
+                    .map(|at| at.elapsed() >= Duration::from_millis(1500))
+                    .unwrap_or(true);
+                if due {
+                    last_inject_attempt = Some(Instant::now());
+                    install_runtime_fallback(&app);
+                }
+            }
         }
     });
 }
@@ -1517,9 +1706,18 @@ async fn open_game_window(
                     emit_login(&page_app, &snapshot);
                 }
                 PageLoadEvent::Finished => {
+                    install_runtime_fallback(&page_app);
                     push_revive_config(&page_app);
                     push_tools_config(&page_app);
                     push_features_config(&page_app);
+                    // 页面脚本异步加载时，稍后再补推一次配置
+                    let delayed = page_app.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(1200));
+                        push_revive_config(&delayed);
+                        push_tools_config(&delayed);
+                        push_features_config(&delayed);
+                    });
                 }
             }
         });
@@ -1545,7 +1743,7 @@ async fn open_game_window(
 
     match builder.build() {
         Ok(_) => {
-            spawn_gacha_poller(app.clone());
+            spawn_runtime_poller(app.clone());
             let snapshot = snapshot_login(&state);
             emit_login(&app, &snapshot);
             Ok(snapshot)

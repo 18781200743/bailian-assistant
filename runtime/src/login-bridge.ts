@@ -17,6 +17,7 @@ import { detectBuild } from "./util";
 
 const w = window as unknown as Window & {
   __bailianLoginBridge?: boolean;
+  __bailianLoginSnapshot?: LoginPayload;
   cc?: { director?: { getScene?: () => unknown } };
   AladinConfig?: { appIdConfig?: { h5?: string } };
   close: typeof window.close;
@@ -237,6 +238,7 @@ function boot(): void {
 
   const tick = (): void => {
     const payload = computeState();
+    w.__bailianLoginSnapshot = payload;
 
     // 登录前：只在登录页做轻量 DOM 辅助；登录后不再跑任何扫描。
     if (payload.phase !== "logged_in" && isGameHost() && document.body) {

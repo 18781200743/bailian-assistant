@@ -625,7 +625,11 @@ function bootstrap(): void {
   };
   window.setInterval(() => {
     try {
-      if (!state.running) pushState();
+      if (!state.running) {
+        // 未开始时也持续读取当前金币，工具页「当前金币」不用等点开始才显示
+        sampleGold();
+        pushState();
+      }
     } catch (_) {
       /* ignore */
     }
