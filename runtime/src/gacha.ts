@@ -44,6 +44,7 @@ const state = {
   waitSince: 0,
   timer: 0,
   run: 0,
+  busySince: 0,
 };
 
 /** 给游戏接口调用加超时，避免请求挂起导致整个抽卡流程卡死。 */
@@ -324,6 +325,7 @@ function stop(reason?: string): void {
   state.running = false;
   state.run += 1;
   state.refreshing = false;
+  state.busySince = 0;
   state.stopReason = reason || "";
   state.action = reason || "已停止";
   if (state.timer) {
@@ -348,9 +350,15 @@ async function step(): Promise<void> {
   const g = cfg();
   const svc = service(g);
   if (busy(svc, g)) {
+    if (!state.busySince) state.busySince = now();
+    if (now() - state.busySince > 10000) {
+      state.busySince = 0;
+      throw new Error("游戏一直处于招募忙碌状态，请关闭并重新打开酒馆/招募界面");
+    }
     state.action = "等待游戏执行其他招募…";
     return;
   }
+  state.busySince = 0;
   const view = findView(g);
   if (!view) throw new Error("请先打开酒馆/招募界面");
   const model = view[g.view.model];
@@ -723,6 +731,7 @@ function start(opts: any): GachaPayload {
     state.lastHero = null;
     state.run += 1;
     state.refreshing = false;
+    state.busySince = 0;
     state.running = true;
     pushState(true);
     tick();
