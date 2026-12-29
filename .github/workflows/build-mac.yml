@@ -1,0 +1,75 @@
+name: build-mac
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master, main]
+    paths:
+      - "src/**"
+      - "runtime/**"
+      - "src-tauri/**"
+      - "package.json"
+      - "package-lock.json"
+      - "vite.config.ts"
+      - "index.html"
+      - ".github/workflows/build-mac.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-mac-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install Rust targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build macOS app (universal)
+        run: npm run tauri build -- --target universal-apple-darwin
+
+      - name: Package outputs
+        run: |
+          set -e
+          OUT="src-tauri/target/universal-apple-darwin/release/bundle"
+          mkdir -p dist-mac
+          DMG=$(ls "$OUT"/dmg/*.dmg | head -n 1)
+          cp "$DMG" dist-mac/Bailian-mac-universal.dmg
+          APP=$(ls -d "$OUT"/macos/*.app | head -n 1)
+          ditto -c -k --keepParent "$APP" dist-mac/Bailian-mac-universal.zip
+          ls -lh dist-mac
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Bailian-mac-universal
+          path: dist-mac/*
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          gh release view mac-latest >/dev/null 2>&1 || \
+            gh release create mac-latest --title "Mac 最新版" --notes "自动构建（通用架构，未签名）"
+          gh release upload mac-latest dist-mac/Bailian-mac-universal.dmg dist-mac/Bailian-mac-universal.zip --clobber

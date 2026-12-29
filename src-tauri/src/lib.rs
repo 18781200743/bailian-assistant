@@ -1,0 +1,1446 @@
+//! 百炼助手 · 桌面端（Windows / macOS）
+//!
+//! 当前功能：
+//!  - 登录：独立游戏窗口（移动端 UA、会话持久化、登录页辅助、状态检测）
+//!  - 快速复活：移植自旧版助手（tp/instant/item/ad/free 等方式，开启才建定时器）
+
+use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tauri::webview::PageLoadEvent;
+use tauri::{
+    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
+
+const GAME_LABEL: &str = "game";
+const MAIN_LABEL: &str = "main";
+const GAME_TITLE: &str = "百炼游戏";
+
+const GAME_URL: &str = "https://mprogram.boomegg.cn/box/game/wx77200645d1c7f35f/h5?appid=wx77200645d1c7f35f&game_platform=h5";
+
+/// 使用 Android UA 打开 H5 游戏，和旧版助手保持一致，登录页才会按手机页面渲染。
+const MOBILE_UA: &str = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
+
+/// 由 runtime/src/index.ts 经 esbuild 生成，文档创建前注入游戏窗口。
+const RUNTIME_JS: &str = include_str!("../scripts/runtime.js");
+
+/// 字段映射（按游戏 build 区分），文档创建前一并注入为 window.__bailianMapping。
+const MAPPING_JSON: &str = include_str!("../mapping.json");
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct LoginStatus {
+    /// idle | loading | login | logged_in | error
+    phase: String,
+    message: String,
+    build: String,
+    account: String,
+    page_url: String,
+    game_open: bool,
+}
+
+impl Default for LoginStatus {
+    fn default() -> Self {
+        Self {
+            phase: "idle".to_string(),
+            message: "尚未打开游戏窗口".to_string(),
+            build: String::new(),
+            account: String::new(),
+            page_url: String::new(),
+            game_open: false,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct LoginReport {
+    phase: Option<String>,
+    message: Option<String>,
+    build: Option<String>,
+    account: Option<String>,
+    page_url: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ReviveConfig {
+    enabled: bool,
+    mode: String,
+    delay_ms: u32,
+    scan_ms: u32,
+    memk_ms: u32,
+    cooldown_ms: u32,
+}
+
+impl Default for ReviveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: "tp".to_string(),
+            delay_ms: 0,
+            scan_ms: 100,
+            memk_ms: 500,
+            cooldown_ms: 200,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct RevivePoint {
+    x: f64,
+    y: f64,
+    text: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct RevivePayload {
+    available: bool,
+    enabled: bool,
+    mode: String,
+    delay_ms: u32,
+    scan_ms: u32,
+    memk_ms: u32,
+    cooldown_ms: u32,
+    count: u64,
+    dead_count: u32,
+    busy: bool,
+    phase: String,
+    reason: String,
+    last_result: String,
+    confirm_at: Option<RevivePoint>,
+    build: String,
+    error: String,
+}
+
+impl Default for RevivePayload {
+    fn default() -> Self {
+        Self {
+            available: false,
+            enabled: false,
+            mode: "tp".to_string(),
+            delay_ms: 0,
+            scan_ms: 100,
+            memk_ms: 500,
+            cooldown_ms: 200,
+            count: 0,
+            dead_count: 0,
+            busy: false,
+            phase: String::new(),
+            reason: "快速复活尚未开启".to_string(),
+            last_result: String::new(),
+            confirm_at: None,
+            build: String::new(),
+            error: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct ToolsConfig {
+    fog_enabled: bool,
+    click_tp_enabled: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct PointXY {
+    x: f64,
+    y: f64,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct FogStatus {
+    enabled: bool,
+    reason: String,
+    hidden: u32,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct ClickTpStatus {
+    enabled: bool,
+    reason: String,
+    error: String,
+    count: u64,
+    last: Option<PointXY>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ToolsPayload {
+    fog: FogStatus,
+    click_tp: ClickTpStatus,
+}
+
+impl Default for ToolsPayload {
+    fn default() -> Self {
+        Self {
+            fog: FogStatus {
+                enabled: false,
+                reason: "迷雾尚未解锁".to_string(),
+                hidden: 0,
+            },
+            click_tp: ClickTpStatus {
+                enabled: false,
+                reason: "鼠标瞬移已关闭".to_string(),
+                error: String::new(),
+                count: 0,
+                last: None,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct RedChannels {
+    world: bool,
+    cross: bool,
+    guild: bool,
+}
+
+impl Default for RedChannels {
+    fn default() -> Self {
+        Self {
+            world: true,
+            cross: true,
+            guild: true,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct FeaturesConfig {
+    mob_enabled: bool,
+    mob_seconds: f64,
+    boss_enabled: bool,
+    boss_seconds: f64,
+    chest_enabled: bool,
+    red_enabled: bool,
+    red_gap: String,
+    red_channels: RedChannels,
+}
+
+impl Default for FeaturesConfig {
+    fn default() -> Self {
+        Self {
+            mob_enabled: false,
+            mob_seconds: 1.0,
+            boss_enabled: false,
+            boss_seconds: 3.0,
+            chest_enabled: false,
+            red_enabled: false,
+            red_gap: "100-200".to_string(),
+            red_channels: RedChannels::default(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct TogglePart {
+    enabled: bool,
+    seconds: f64,
+    reason: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct KillsPart {
+    mob: u64,
+    boss: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct MapFeaturePart {
+    mob: TogglePart,
+    boss: TogglePart,
+    entering: bool,
+    kills: KillsPart,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct ChestPart {
+    enabled: bool,
+    count: u64,
+    busy: bool,
+    reason: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct RedPart {
+    enabled: bool,
+    gap_mode: String,
+    channels: RedChannels,
+    today: u64,
+    green: u64,
+    pending: u32,
+    event: bool,
+    reason: String,
+    role: String,
+}
+
+impl Default for RedPart {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            gap_mode: "100-200".to_string(),
+            channels: RedChannels::default(),
+            today: 0,
+            green: 0,
+            pending: 0,
+            event: false,
+            reason: "已关闭".to_string(),
+            role: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct FeaturesPayload {
+    map: MapFeaturePart,
+    chest: ChestPart,
+    red: RedPart,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct GachaHero {
+    id: u64,
+    name: String,
+    quality: u32,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct GachaStats {
+    draws: u64,
+    kept: u64,
+    abandoned: u64,
+    refreshes: u64,
+    green_spent: f64,
+    red_appear: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct GachaCandidate {
+    hero_id: u64,
+    name: String,
+    quality: u32,
+    selected: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct GachaRecord {
+    id: u64,
+    name: String,
+    quality: u32,
+    count: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct GachaCounter {
+    appear: u64,
+    hit: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct GachaPayload {
+    ready: bool,
+    state_reason: String,
+    running: bool,
+    action: String,
+    error: String,
+    stop_reason: String,
+    last_hero: Option<GachaHero>,
+    stats: GachaStats,
+    candidates: Vec<GachaCandidate>,
+    records: Vec<GachaRecord>,
+    counters: std::collections::HashMap<String, GachaCounter>,
+    fragments: std::collections::HashMap<String, f64>,
+    gold: Option<f64>,
+    green: Option<f64>,
+    context_id: Option<i64>,
+    bet: Option<i64>,
+    draw_count: Option<i64>,
+    build: String,
+}
+
+impl Default for GachaPayload {
+    fn default() -> Self {
+        Self {
+            ready: false,
+            state_reason: "尚未连接游戏".to_string(),
+            running: false,
+            action: String::new(),
+            error: String::new(),
+            stop_reason: String::new(),
+            last_hero: None,
+            stats: GachaStats::default(),
+            candidates: Vec::new(),
+            records: Vec::new(),
+            counters: std::collections::HashMap::new(),
+            fragments: std::collections::HashMap::new(),
+            gold: None,
+            green: None,
+            context_id: None,
+            bet: None,
+            draw_count: None,
+            build: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct GachaStartOpts {
+    targets: Vec<String>,
+    keep_quality: u32,
+    max_draws: u64,
+    delay_ms: u64,
+    turbo: bool,
+    refresh: bool,
+    max_green: f64,
+    max_bet: bool,
+    always_abandon: bool,
+}
+
+impl Default for GachaStartOpts {
+    fn default() -> Self {
+        Self {
+            targets: Vec::new(),
+            keep_quality: 6,
+            max_draws: 0,
+            delay_ms: 1200,
+            turbo: false,
+            refresh: false,
+            max_green: 0.0,
+            max_bet: true,
+            always_abandon: false,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct FastFarmPayload {
+    running: bool,
+    action: String,
+    error: String,
+    stop_reason: String,
+    selected: Vec<String>,
+    kills: u64,
+    gold: Option<f64>,
+    earned: f64,
+    elapsed_sec: f64,
+    gold_rate: f64,
+    build: String,
+}
+
+impl Default for FastFarmPayload {
+    fn default() -> Self {
+        Self {
+            running: false,
+            action: "尚未开始".to_string(),
+            error: String::new(),
+            stop_reason: String::new(),
+            selected: Vec::new(),
+            kills: 0,
+            gold: None,
+            earned: 0.0,
+            elapsed_sec: 0.0,
+            gold_rate: 0.0,
+            build: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct FastFarmStartOpts {
+    monsters: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct TitleState {
+    login: Option<LoginReport>,
+    revive: Option<RevivePayload>,
+    tools: Option<ToolsPayload>,
+    features: Option<FeaturesPayload>,
+    gacha: Option<GachaPayload>,
+    fastfarm: Option<FastFarmPayload>,
+}
+
+struct AppData {
+    login: LoginStatus,
+    revive: RevivePayload,
+    revive_config: ReviveConfig,
+    tools: ToolsPayload,
+    tools_config: ToolsConfig,
+    features: FeaturesPayload,
+    features_config: FeaturesConfig,
+    gacha: GachaPayload,
+    fastfarm: FastFarmPayload,
+    last_confirm_click: Option<Instant>,
+}
+
+struct AppState {
+    data: Mutex<AppData>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            data: Mutex::new(AppData {
+                login: LoginStatus::default(),
+                revive: RevivePayload::default(),
+                revive_config: ReviveConfig::default(),
+                tools: ToolsPayload::default(),
+                tools_config: ToolsConfig::default(),
+                features: FeaturesPayload::default(),
+                features_config: FeaturesConfig::default(),
+                gacha: GachaPayload::default(),
+                fastfarm: FastFarmPayload::default(),
+                last_confirm_click: None,
+            }),
+        }
+    }
+}
+
+fn cap_text(value: &str, max_chars: usize) -> String {
+    let trimmed = value.trim();
+    let mut out: String = trimmed.chars().take(max_chars).collect();
+    if trimmed.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+/// 去掉查询参数和 hash，界面只展示页面路径，不把登录票据带到界面日志里。
+fn clean_url(raw: &str) -> String {
+    let no_query = raw.split('?').next().unwrap_or(raw);
+    let no_hash = no_query.split('#').next().unwrap_or(no_query);
+    cap_text(no_hash, 300)
+}
+
+fn emit_login(app: &AppHandle, status: &LoginStatus) {
+    let _ = app.emit_to(MAIN_LABEL, "login-state", status.clone());
+}
+
+fn emit_revive(app: &AppHandle, status: &RevivePayload) {
+    let _ = app.emit_to(MAIN_LABEL, "revive-state", status.clone());
+}
+
+fn emit_tools(app: &AppHandle, status: &ToolsPayload) {
+    let _ = app.emit_to(MAIN_LABEL, "tools-state", status.clone());
+}
+
+fn emit_features(app: &AppHandle, status: &FeaturesPayload) {
+    let _ = app.emit_to(MAIN_LABEL, "features-state", status.clone());
+}
+
+fn emit_gacha(app: &AppHandle, status: &GachaPayload) {
+    let _ = app.emit_to(MAIN_LABEL, "gacha-state", status.clone());
+}
+
+fn emit_fastfarm(app: &AppHandle, status: &FastFarmPayload) {
+    let _ = app.emit_to(MAIN_LABEL, "fastfarm-state", status.clone());
+}
+
+fn sanitize_fastfarm(mut payload: FastFarmPayload) -> FastFarmPayload {
+    payload.action = cap_text(&payload.action, 200);
+    payload.error = cap_text(&payload.error, 200);
+    payload.stop_reason = cap_text(&payload.stop_reason, 200);
+    payload.build = cap_text(&payload.build, 64);
+    payload.selected = payload
+        .selected
+        .into_iter()
+        .take(32)
+        .map(|name| cap_text(&name, 60))
+        .collect();
+    payload
+}
+
+fn sanitize_gacha(mut payload: GachaPayload) -> GachaPayload {
+    payload.state_reason = cap_text(&payload.state_reason, 200);
+    payload.action = cap_text(&payload.action, 200);
+    payload.error = cap_text(&payload.error, 200);
+    payload.stop_reason = cap_text(&payload.stop_reason, 200);
+    payload.build = cap_text(&payload.build, 64);
+    for hero in &mut payload.candidates {
+        hero.name = cap_text(&hero.name, 60);
+    }
+    for rec in &mut payload.records {
+        rec.name = cap_text(&rec.name, 60);
+    }
+    if let Some(hero) = &mut payload.last_hero {
+        hero.name = cap_text(&hero.name, 60);
+    }
+    payload
+}
+
+fn sanitize_features(mut payload: FeaturesPayload) -> FeaturesPayload {
+    payload.map.mob.seconds = payload.map.mob.seconds.clamp(1.0, 600.0);
+    payload.map.boss.seconds = payload.map.boss.seconds.clamp(1.0, 600.0);
+    payload.map.mob.reason = cap_text(&payload.map.mob.reason, 240);
+    payload.map.boss.reason = cap_text(&payload.map.boss.reason, 240);
+    payload.chest.reason = cap_text(&payload.chest.reason, 240);
+    payload.red.reason = cap_text(&payload.red.reason, 240);
+    payload.red.role = cap_text(&payload.red.role, 80);
+    if !matches!(payload.red.gap_mode.as_str(), "1-10" | "10-50" | "50-100" | "100-200") {
+        payload.red.gap_mode = "100-200".to_string();
+    }
+    payload
+}
+
+fn sanitize_tools(mut payload: ToolsPayload) -> ToolsPayload {
+    payload.fog.reason = cap_text(&payload.fog.reason, 200);
+    payload.click_tp.reason = cap_text(&payload.click_tp.reason, 200);
+    payload.click_tp.error = cap_text(&payload.click_tp.error, 200);
+    if let Some(last) = &payload.click_tp.last {
+        if !last.x.is_finite() || !last.y.is_finite() {
+            payload.click_tp.last = None;
+        }
+    }
+    payload
+}
+
+fn apply_login_report(current: &mut LoginStatus, payload: LoginReport) {
+    if let Some(phase) = payload.phase {
+        match phase.as_str() {
+            "loading" | "login" | "logged_in" => current.phase = phase,
+            _ => {}
+        }
+    }
+    if let Some(message) = payload.message {
+        current.message = cap_text(&message, 200);
+    }
+    if let Some(build) = payload.build {
+        current.build = cap_text(&build, 64);
+    }
+    if let Some(account) = payload.account {
+        current.account = cap_text(&account, 80);
+    }
+    if let Some(page_url) = payload.page_url {
+        current.page_url = clean_url(&page_url);
+    }
+    current.game_open = true;
+}
+
+fn sanitize_mode(mode: &str) -> String {
+    match mode {
+        "tp" | "instant" | "item" | "ad" | "free" | "local" => mode.to_string(),
+        _ => "tp".to_string(),
+    }
+}
+
+fn sanitize_revive(mut payload: RevivePayload) -> RevivePayload {
+    payload.mode = sanitize_mode(&payload.mode);
+    payload.delay_ms = payload.delay_ms.min(10_000);
+    payload.scan_ms = payload.scan_ms.clamp(30, 1000);
+    payload.memk_ms = payload.memk_ms.min(5000);
+    payload.cooldown_ms = payload.cooldown_ms.min(5000);
+    payload.reason = cap_text(&payload.reason, 300);
+    payload.last_result = cap_text(&payload.last_result, 200);
+    payload.phase = cap_text(&payload.phase, 40);
+    payload.error = cap_text(&payload.error, 200);
+    payload.build = cap_text(&payload.build, 64);
+    if let Some(point) = &payload.confirm_at {
+        if !point.x.is_finite() || !point.y.is_finite() || point.x <= 0.0 || point.y <= 0.0 {
+            payload.confirm_at = None;
+        }
+    }
+    payload
+}
+
+fn snapshot_login(state: &State<'_, AppState>) -> LoginStatus {
+    state
+        .data
+        .lock()
+        .map(|guard| guard.login.clone())
+        .unwrap_or_default()
+}
+
+fn snapshot_revive(state: &State<'_, AppState>) -> RevivePayload {
+    state
+        .data
+        .lock()
+        .map(|guard| guard.revive.clone())
+        .unwrap_or_default()
+}
+
+fn current_revive_config(app: &AppHandle) -> ReviveConfig {
+    app.state::<AppState>()
+        .data
+        .lock()
+        .map(|guard| guard.revive_config.clone())
+        .unwrap_or_default()
+}
+
+/// 把当前快速复活配置下发给游戏页运行时（窗口不在或页面未就绪时忽略）。
+fn push_revive_config(app: &AppHandle) {
+    let config = current_revive_config(app);
+    let Ok(json) = serde_json::to_string(&config) else {
+        return;
+    };
+    if let Some(window) = app.get_webview_window(GAME_LABEL) {
+        let script = format!(
+            "try{{window.__bailianRevive&&window.__bailianRevive.configure({json});}}catch(e){{}}"
+        );
+        let _ = window.eval(script);
+    }
+}
+
+fn push_tools_config(app: &AppHandle) {
+    let config = app
+        .state::<AppState>()
+        .data
+        .lock()
+        .map(|guard| guard.tools_config.clone())
+        .unwrap_or_default();
+    let Ok(json) = serde_json::to_string(&config) else {
+        return;
+    };
+    if let Some(window) = app.get_webview_window(GAME_LABEL) {
+        let script = format!(
+            "try{{window.__bailianTools&&window.__bailianTools.configure({json});}}catch(e){{}}"
+        );
+        let _ = window.eval(script);
+    }
+}
+
+fn push_features_config(app: &AppHandle) {
+    let config = app
+        .state::<AppState>()
+        .data
+        .lock()
+        .map(|guard| guard.features_config.clone())
+        .unwrap_or_default();
+    let Ok(json) = serde_json::to_string(&config) else {
+        return;
+    };
+    if let Some(window) = app.get_webview_window(GAME_LABEL) {
+        let script = format!(
+            "try{{window.__bailianFeatures&&window.__bailianFeatures.configure({json});}}catch(e){{}}"
+        );
+        let _ = window.eval(script);
+    }
+}
+
+#[tauri::command]
+fn get_login_state(state: State<'_, AppState>) -> LoginStatus {
+    snapshot_login(&state)
+}
+
+#[tauri::command]
+fn report_login(app: AppHandle, state: State<'_, AppState>, payload: LoginReport) {
+    let snapshot = {
+        let Ok(mut data) = state.data.lock() else {
+            return;
+        };
+        apply_login_report(&mut data.login, payload);
+        data.login.clone()
+    };
+    emit_login(&app, &snapshot);
+}
+
+#[tauri::command]
+fn get_revive_config(state: State<'_, AppState>) -> ReviveConfig {
+    state
+        .data
+        .lock()
+        .map(|guard| guard.revive_config.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn get_revive_state(state: State<'_, AppState>) -> RevivePayload {
+    snapshot_revive(&state)
+}
+
+#[tauri::command]
+fn set_revive_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: ReviveConfig,
+) -> RevivePayload {
+    let normalized = ReviveConfig {
+        enabled: config.enabled,
+        mode: sanitize_mode(&config.mode),
+        delay_ms: config.delay_ms.min(10_000),
+        scan_ms: config.scan_ms.clamp(30, 1000),
+        memk_ms: config.memk_ms.min(5000),
+        cooldown_ms: config.cooldown_ms.min(5000),
+    };
+    let snapshot = {
+        let Ok(mut data) = state.data.lock() else {
+            return RevivePayload::default();
+        };
+        data.revive_config = normalized.clone();
+        // 先乐观更新界面，运行时随后会上报真实状态
+        data.revive.enabled = normalized.enabled;
+        data.revive.mode = normalized.mode.clone();
+        data.revive.delay_ms = normalized.delay_ms;
+        data.revive.scan_ms = normalized.scan_ms;
+        data.revive.memk_ms = normalized.memk_ms;
+        data.revive.cooldown_ms = normalized.cooldown_ms;
+        data.revive.clone()
+    };
+    emit_revive(&app, &snapshot);
+    push_revive_config(&app);
+    snapshot
+}
+
+#[tauri::command]
+fn revive_now(app: AppHandle) -> Result<(), String> {
+    let Some(window) = app.get_webview_window(GAME_LABEL) else {
+        return Err("请先打开游戏窗口并进入游戏".to_string());
+    };
+    window
+        .eval("try{window.__bailianRevive&&window.__bailianRevive.reviveNow();}catch(e){}")
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn get_tools_config(state: State<'_, AppState>) -> ToolsConfig {
+    state
+        .data
+        .lock()
+        .map(|guard| guard.tools_config.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn get_tools_state(state: State<'_, AppState>) -> ToolsPayload {
+    state
+        .data
+        .lock()
+        .map(|guard| guard.tools.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn set_tools_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: ToolsConfig,
+) -> ToolsPayload {
+    let snapshot = {
+        let Ok(mut data) = state.data.lock() else {
+            return ToolsPayload::default();
+        };
+        data.tools_config = ToolsConfig {
+            fog_enabled: config.fog_enabled,
+            click_tp_enabled: config.click_tp_enabled,
+        };
+        data.tools.fog.enabled = data.tools_config.fog_enabled;
+        data.tools.click_tp.enabled = data.tools_config.click_tp_enabled;
+        data.tools.clone()
+    };
+    emit_tools(&app, &snapshot);
+    push_tools_config(&app);
+    snapshot
+}
+
+#[tauri::command]
+fn clear_stuck(app: AppHandle) -> Result<String, String> {
+    let Some(window) = app.get_webview_window(GAME_LABEL) else {
+        return Err("请先打开游戏窗口并进入游戏".to_string());
+    };
+    window
+        .eval("try{window.__bailianTools&&window.__bailianTools.clearStuck();}catch(e){}")
+        .map_err(|error| error.to_string())?;
+    Ok("已清除卡图标记".to_string())
+}
+
+#[tauri::command]
+fn report_tools(app: AppHandle, state: State<'_, AppState>, payload: ToolsPayload) {
+    let payload = sanitize_tools(payload);
+    let snapshot = {
+        let Ok(mut data) = state.data.lock() else {
+            return;
+        };
+        data.tools = payload;
+        data.tools.clone()
+    };
+    emit_tools(&app, &snapshot);
+}
+
+#[tauri::command]
+fn get_features_config(state: State<'_, AppState>) -> FeaturesConfig {
+    state
+        .data
+        .lock()
+        .map(|guard| guard.features_config.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn get_features_state(state: State<'_, AppState>) -> FeaturesPayload {
+    state
+        .data
+        .lock()
+        .map(|guard| guard.features.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn set_features_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: FeaturesConfig,
+) -> FeaturesPayload {
+    let snapshot = {
+        let Ok(mut data) = state.data.lock() else {
+            return FeaturesPayload::default();
+        };
+        let normalized = FeaturesConfig {
+            mob_enabled: config.mob_enabled,
+            mob_seconds: config.mob_seconds.clamp(1.0, 600.0),
+            boss_enabled: config.boss_enabled,
+            boss_seconds: config.boss_seconds.clamp(1.0, 600.0),
+            chest_enabled: config.chest_enabled,
+            red_enabled: config.red_enabled,
+            red_gap: if matches!(config.red_gap.as_str(), "1-10" | "10-50" | "50-100" | "100-200") {
+                config.red_gap.clone()
+            } else {
+                "100-200".to_string()
+            },
+            red_channels: config.red_channels.clone(),
+        };
+        data.features_config = normalized.clone();
+        data.features.map.mob.enabled = normalized.mob_enabled;
+        data.features.map.mob.seconds = normalized.mob_seconds;
+        data.features.map.boss.enabled = normalized.boss_enabled;
+        data.features.map.boss.seconds = normalized.boss_seconds;
+        data.features.chest.enabled = normalized.chest_enabled;
+        data.features.red.enabled = normalized.red_enabled;
+        data.features.red.gap_mode = normalized.red_gap.clone();
+        data.features.red.channels = normalized.red_channels.clone();
+        data.features.clone()
+    };
+    emit_features(&app, &snapshot);
+    push_features_config(&app);
+    snapshot
+}
+
+#[tauri::command]
+fn report_features(app: AppHandle, state: State<'_, AppState>, payload: FeaturesPayload) {
+    let payload = sanitize_features(payload);
+    let snapshot = {
+        let Ok(mut data) = state.data.lock() else {
+            return;
+        };
+        data.features = payload;
+        data.features.clone()
+    };
+    emit_features(&app, &snapshot);
+}
+
+#[tauri::command]
+fn get_gacha_state(state: State<'_, AppState>) -> GachaPayload {
+    state
+        .data
+        .lock()
+        .map(|guard| guard.gacha.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn report_gacha(app: AppHandle, state: State<'_, AppState>, payload: GachaPayload) {
+    let payload = sanitize_gacha(payload);
+    let snapshot = {
+        let Ok(mut data) = state.data.lock() else {
+            return;
+        };
+        data.gacha = payload;
+        data.gacha.clone()
+    };
+    emit_gacha(&app, &snapshot);
+}
+
+#[tauri::command]
+fn gacha_start(app: AppHandle, opts: GachaStartOpts) -> Result<(), String> {
+    let Some(window) = app.get_webview_window(GAME_LABEL) else {
+        return Err("请先打开游戏窗口并进入酒馆/招募界面".to_string());
+    };
+    let Ok(json) = serde_json::to_string(&opts) else {
+        return Err("抽卡参数无效".to_string());
+    };
+    let script = format!(
+        "try{{window.__bailianGacha&&window.__bailianGacha.start({json});}}catch(e){{}}"
+    );
+    window.eval(script).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn gacha_stop(app: AppHandle) -> Result<(), String> {
+    let Some(window) = app.get_webview_window(GAME_LABEL) else {
+        return Ok(());
+    };
+    window
+        .eval("try{window.__bailianGacha&&window.__bailianGacha.stop('已手动停止');}catch(e){}")
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn get_fastfarm_state(state: State<'_, AppState>) -> FastFarmPayload {
+    state
+        .data
+        .lock()
+        .map(|guard| guard.fastfarm.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn report_fastfarm(app: AppHandle, state: State<'_, AppState>, payload: FastFarmPayload) {
+    let payload = sanitize_fastfarm(payload);
+    let snapshot = {
+        let Ok(mut data) = state.data.lock() else {
+            return;
+        };
+        data.fastfarm = payload;
+        data.fastfarm.clone()
+    };
+    emit_fastfarm(&app, &snapshot);
+}
+
+#[tauri::command]
+fn fastfarm_start(app: AppHandle, opts: FastFarmStartOpts) -> Result<(), String> {
+    let Some(window) = app.get_webview_window(GAME_LABEL) else {
+        return Err("请先打开游戏窗口并进入地图".to_string());
+    };
+    let Ok(json) = serde_json::to_string(&opts) else {
+        return Err("参数无效".to_string());
+    };
+    let script = format!(
+        "try{{window.__bailianFastFarm&&window.__bailianFastFarm.start({json});}}catch(e){{}}"
+    );
+    window.eval(script).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn fastfarm_stop(app: AppHandle) -> Result<(), String> {
+    let Some(window) = app.get_webview_window(GAME_LABEL) else {
+        return Ok(());
+    };
+    window
+        .eval("try{window.__bailianFastFarm&&window.__bailianFastFarm.stop('已手动停止');}catch(e){}")
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn report_revive(app: AppHandle, state: State<'_, AppState>, payload: RevivePayload) {
+    let payload = sanitize_revive(payload);
+    let (snapshot, confirm_point) = {
+        let Ok(mut data) = state.data.lock() else {
+            return;
+        };
+        let point = payload.confirm_at.clone();
+        data.revive = payload;
+        (data.revive.clone(), point)
+    };
+    emit_revive(&app, &snapshot);
+    if let Some(point) = confirm_point {
+        maybe_click_confirm(&app, point.x, point.y);
+    }
+}
+
+/// 全灭面板「放弃」后的确认弹窗：页内假点击游戏不认，由宿主发一次真鼠标点击。
+fn maybe_click_confirm(app: &AppHandle, x: f64, y: f64) {
+    {
+        let state = app.state::<AppState>();
+        let Ok(mut data) = state.data.lock() else {
+            return;
+        };
+        if let Some(last) = data.last_confirm_click {
+            if last.elapsed() < Duration::from_millis(1500) {
+                return;
+            }
+        }
+        data.last_confirm_click = Some(Instant::now());
+    }
+    let app_click = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        native_click(&app_click, x, y);
+    });
+}
+
+fn native_click(app: &AppHandle, x_css: f64, y_css: f64) {
+    let Some(window) = app.get_webview_window(GAME_LABEL) else {
+        return;
+    };
+    let _ = window.set_focus();
+    std::thread::sleep(Duration::from_millis(40));
+    let Ok(pos) = window.inner_position() else {
+        return;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let x = pos.x + (x_css * scale).round() as i32;
+    let y = pos.y + (y_css * scale).round() as i32;
+
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let _ = SetCursorPos(x, y);
+        std::thread::sleep(Duration::from_millis(30));
+        mouse_event(0x0002, 0, 0, 0, 0); // MOUSEEVENTF_LEFTDOWN
+        std::thread::sleep(Duration::from_millis(30));
+        mouse_event(0x0004, 0, 0, 0, 0); // MOUSEEVENTF_LEFTUP
+    }
+
+    #[cfg(target_os = "macos")]
+    mac_click::click(x, y);
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let _ = (x, y);
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetCursorPos(x: i32, y: i32) -> i32;
+    fn mouse_event(flags: u32, dx: u32, dy: u32, data: u32, extra: usize);
+}
+
+/// macOS 原生鼠标点击（CGEvent），用于全灭确认弹窗。
+#[cfg(target_os = "macos")]
+mod mac_click {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    type CGEventRef = *mut c_void;
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+        fn CGEventCreateMouseEvent(
+            source: *mut c_void,
+            mouse_type: u32,
+            position: CGPoint,
+            button: u32,
+        ) -> CGEventRef;
+        fn CGEventPost(tap: u32, event: CGEventRef);
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *mut c_void);
+    }
+
+    pub fn click(x: i32, y: i32) {
+        unsafe {
+            // kCGEventSourceStateHIDSystemState = 1
+            let source = CGEventSourceCreate(1);
+            let point = CGPoint {
+                x: x as f64,
+                y: y as f64,
+            };
+            // kCGEventMouseMoved=5, kCGEventLeftMouseDown=1, kCGEventLeftMouseUp=2
+            // kCGHIDEventTap=0, kCGMouseButtonLeft=0
+            for (kind, wait_ms) in [(5u32, 30u64), (1u32, 30u64), (2u32, 0u64)] {
+                let event = CGEventCreateMouseEvent(source, kind, point, 0);
+                if !event.is_null() {
+                    CGEventPost(0, event);
+                    CFRelease(event as *mut c_void);
+                }
+                if wait_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                }
+            }
+            if !source.is_null() {
+                CFRelease(source);
+            }
+        }
+    }
+}
+
+/// 标题兜底通道：runtime 把登录/复活状态合并写进 document.title。
+fn accept_title_state(app: &AppHandle, title: &str) {
+    let Some(rest) = title.strip_prefix("BL_STATE:") else {
+        return;
+    };
+    let Ok(parsed) = serde_json::from_str::<TitleState>(rest) else {
+        return;
+    };
+    let mut login_snapshot = None;
+    let mut revive_snapshot = None;
+    let mut tools_snapshot = None;
+    let mut features_snapshot = None;
+    let mut gacha_snapshot = None;
+    let mut fastfarm_snapshot = None;
+    {
+        let state = app.state::<AppState>();
+        let Ok(mut data) = state.data.lock() else {
+            return;
+        };
+        if let Some(login) = parsed.login {
+            apply_login_report(&mut data.login, login);
+            login_snapshot = Some(data.login.clone());
+        }
+        if let Some(revive) = parsed.revive {
+            data.revive = sanitize_revive(revive);
+            revive_snapshot = Some(data.revive.clone());
+        }
+        if let Some(tools) = parsed.tools {
+            data.tools = sanitize_tools(tools);
+            tools_snapshot = Some(data.tools.clone());
+        }
+        if let Some(features) = parsed.features {
+            data.features = sanitize_features(features);
+            features_snapshot = Some(data.features.clone());
+        }
+        if let Some(gacha) = parsed.gacha {
+            data.gacha = sanitize_gacha(gacha);
+            gacha_snapshot = Some(data.gacha.clone());
+        }
+        if let Some(fastfarm) = parsed.fastfarm {
+            data.fastfarm = sanitize_fastfarm(fastfarm);
+            fastfarm_snapshot = Some(data.fastfarm.clone());
+        }
+    }
+    if let Some(snapshot) = login_snapshot {
+        emit_login(app, &snapshot);
+    }
+    if let Some(snapshot) = revive_snapshot {
+        emit_revive(app, &snapshot);
+        if let Some(point) = &snapshot.confirm_at {
+            maybe_click_confirm(app, point.x, point.y);
+        }
+    }
+    if let Some(snapshot) = tools_snapshot {
+        emit_tools(app, &snapshot);
+    }
+    if let Some(snapshot) = features_snapshot {
+        emit_features(app, &snapshot);
+    }
+    if let Some(snapshot) = gacha_snapshot {
+        emit_gacha(app, &snapshot);
+    }
+    if let Some(snapshot) = fastfarm_snapshot {
+        emit_fastfarm(app, &snapshot);
+    }
+}
+
+fn build_init_script() -> String {
+    format!(
+        "window.__bailianMapping = {mapping};\n{runtime}",
+        mapping = MAPPING_JSON,
+        runtime = RUNTIME_JS
+    )
+}
+
+/// 打开（或聚焦）游戏登录窗口。
+///
+/// 注意：Tauri 文档要求异步命令里创建窗口，避免 Windows WebView2 同步回调死锁。
+#[tauri::command]
+async fn open_game_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<LoginStatus, String> {
+    if let Some(window) = app.get_webview_window(GAME_LABEL) {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        return Ok(snapshot_login(&state));
+    }
+
+    let url = GAME_URL
+        .parse::<tauri::Url>()
+        .map_err(|error| format!("游戏地址无效：{error}"))?;
+
+    {
+        let Ok(mut data) = state.data.lock() else {
+            return Err("登录状态不可用".to_string());
+        };
+        data.login.game_open = true;
+        data.login.phase = "loading".to_string();
+        data.login.message = "游戏窗口已打开，正在加载…".to_string();
+        data.login.build.clear();
+        data.login.account.clear();
+        data.login.page_url = clean_url(GAME_URL);
+        data.revive.available = false;
+        data.revive.enabled = false;
+        data.revive.reason = "等待游戏加载…".to_string();
+        data.tools.fog.enabled = false;
+        data.tools.fog.reason = "等待游戏加载…".to_string();
+        data.tools.click_tp.enabled = false;
+        data.tools.click_tp.reason = "等待游戏加载…".to_string();
+        data.tools.click_tp.error.clear();
+    }
+
+    let init_script = build_init_script();
+    let page_app = app.clone();
+    let title_app = app.clone();
+    let mut builder = WebviewWindowBuilder::new(&app, GAME_LABEL, WebviewUrl::External(url))
+        .title(GAME_TITLE)
+        .inner_size(390.0, 844.0)
+        .min_inner_size(300.0, 480.0)
+        .resizable(true)
+        .user_agent(MOBILE_UA)
+        .initialization_script(init_script)
+        .on_document_title_changed(move |window, title| {
+            if window.label() == GAME_LABEL {
+                accept_title_state(&title_app, &title);
+            }
+        })
+        .on_page_load(move |window, payload| {
+            if window.label() != GAME_LABEL {
+                return;
+            }
+            match payload.event() {
+                PageLoadEvent::Started => {
+                    let snapshot = {
+                        let state = page_app.state::<AppState>();
+                        let Ok(mut data) = state.data.lock() else {
+                            return;
+                        };
+                        data.login.game_open = true;
+                        data.login.phase = "loading".to_string();
+                        data.login.message = "正在加载游戏页面…".to_string();
+                        data.login.page_url = clean_url(payload.url().as_str());
+                        data.login.clone()
+                    };
+                    emit_login(&page_app, &snapshot);
+                }
+                PageLoadEvent::Finished => {
+                    push_revive_config(&page_app);
+                    push_tools_config(&page_app);
+                    push_features_config(&page_app);
+                }
+            }
+        });
+
+    // Windows：给游戏窗口单独的用户数据目录，Cookie/登录态持久化且不和助手界面混用。
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(dir) = app.path().app_data_dir() {
+            let profile = dir.join("game-profile");
+            if std::fs::create_dir_all(&profile).is_ok() {
+                builder = builder.data_directory(profile);
+            }
+        }
+    }
+
+    match builder.build() {
+        Ok(_) => {
+            let snapshot = snapshot_login(&state);
+            emit_login(&app, &snapshot);
+            Ok(snapshot)
+        }
+        Err(error) => {
+            let message = format!("打开游戏窗口失败：{error}");
+            let snapshot = {
+                let Ok(mut data) = state.data.lock() else {
+                    return Err(message);
+                };
+                data.login.game_open = false;
+                data.login.phase = "error".to_string();
+                data.login.message = message.clone();
+                data.login.clone()
+            };
+            emit_login(&app, &snapshot);
+            Err(message)
+        }
+    }
+}
+
+#[tauri::command]
+fn close_game_window(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(GAME_LABEL) {
+        window.close().map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .manage(AppState::default())
+        .on_window_event(|window, event| {
+            if window.label() != GAME_LABEL {
+                return;
+            }
+            if matches!(event, WindowEvent::Destroyed) {
+                let app = window.app_handle();
+                let (login_snapshot, revive_snapshot, tools_snapshot) = {
+                    let state = app.state::<AppState>();
+                    let Ok(mut data) = state.data.lock() else {
+                        return;
+                    };
+                    data.login.game_open = false;
+                    data.login.phase = "idle".to_string();
+                    data.login.message = "游戏窗口已关闭".to_string();
+                    data.login.build.clear();
+                    data.login.account.clear();
+                    data.revive.available = false;
+                    data.revive.enabled = false;
+                    data.revive.busy = false;
+                    data.revive.phase.clear();
+                    data.revive.dead_count = 0;
+                    data.revive.confirm_at = None;
+                    data.revive.reason = "游戏窗口已关闭".to_string();
+                    data.tools.fog.enabled = false;
+                    data.tools.fog.hidden = 0;
+                    data.tools.fog.reason = "游戏窗口已关闭".to_string();
+                    data.tools.click_tp.enabled = false;
+                    data.tools.click_tp.error.clear();
+                    data.tools.click_tp.reason = "游戏窗口已关闭".to_string();
+                    (data.login.clone(), data.revive.clone(), data.tools.clone())
+                };
+                emit_login(app, &login_snapshot);
+                emit_revive(app, &revive_snapshot);
+                emit_tools(app, &tools_snapshot);
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_login_state,
+            report_login,
+            open_game_window,
+            close_game_window,
+            get_revive_config,
+            get_revive_state,
+            set_revive_config,
+            revive_now,
+            report_revive,
+            get_tools_config,
+            get_tools_state,
+            set_tools_config,
+            report_tools,
+            clear_stuck,
+            get_features_config,
+            get_features_state,
+            set_features_config,
+            report_features,
+            get_gacha_state,
+            report_gacha,
+            gacha_start,
+            gacha_stop,
+            get_fastfarm_state,
+            report_fastfarm,
+            fastfarm_start,
+            fastfarm_stop
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

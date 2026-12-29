@@ -1,0 +1,2442 @@
+/**
+ * 地图刷新（小怪/BOSS）、自动开宝箱、快速抢红包
+ * 移植自旧版助手；所有定时器都只在对应功能开启时存在。
+ */
+
+import { reportFeatures, type FeaturesPayload } from "./host";
+import { detectBuild, mappingForBuild, msgOf } from "./util";
+import { currentMap, rn, mapConfig, fastEnterMap } from "./revive";
+
+const w = window as unknown as Window & Record<string, any>;
+const now = () => Date.now();
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+interface FeatureConfig {
+  mobEnabled: boolean;
+  mobSeconds: number;
+  bossEnabled: boolean;
+  bossSeconds: number;
+  chestEnabled: boolean;
+  redEnabled: boolean;
+  redGap: string;
+  redChannels: { world: boolean; cross: boolean; guild: boolean };
+}
+
+const cfg: FeatureConfig = {
+  mobEnabled: false,
+  mobSeconds: 1,
+  bossEnabled: false,
+  bossSeconds: 3,
+  chestEnabled: false,
+  redEnabled: false,
+  redGap: "100-200",
+  redChannels: { world: true, cross: true, guild: true },
+};
+
+/* ============================== 地图刷新 ============================== */
+
+const mapState = {
+  mob: { enabled: false, seconds: 1, reason: "已关闭" },
+  boss: { enabled: false, seconds: 3, reason: "已关闭" },
+  timer: 0,
+  entering: false,
+  lastEnterAt: 0,
+  deathSince: Object.create(null) as Record<string, number>,
+  deadCounted: Object.create(null) as Record<string, boolean>,
+  handled: Object.create(null) as Record<string, boolean>,
+  mobAt: 0,
+  bossAt: 0,
+  pendingKind: "",
+  kills: { mob: 0, boss: 0 },
+  lastBossName: "",
+  reloadFails: 0,
+  enterBlocked: false,
+};
+
+function bossMatchers(mapCfg: any) {
+  const collect = (list: any, fallback: any) => {
+    const out: string[] = [];
+    const push = (item: any) => {
+      const text = String(item === undefined || item === null ? "" : item).trim();
+      if (text) out.push(text);
+    };
+    if (Array.isArray(list)) list.forEach(push);
+    if (Array.isArray(fallback)) fallback.forEach(push);
+    return out;
+  };
+  const extra = w.__zzAssistNames || {};
+  const keywords = collect(extra.bossKeywords || extra.boss_keywords, mapCfg.bossKeywords);
+  const ids = collect(extra.bossIds || extra.boss_ids, mapCfg.bossIds);
+  let minHp = Number(extra.bossHpMin || extra.boss_hp_min || mapCfg.bossHpMin);
+  if (!Number.isFinite(minHp) || minHp <= 0) minHp = 500000;
+  return { keywords, ids, minHp };
+}
+
+function mapRuntime() {
+  const map = currentMap();
+  const mcfg = map && map.map;
+  if (!mcfg || !mcfg.unit || !mcfg.enter) throw new Error("当前版本还没有地图字段映射");
+  const holder = w[mcfg.holder];
+  if (!holder) throw new Error("还没进入游戏，请先进入地图");
+  const state_ = holder[mcfg.state];
+  const active = holder[mcfg.scene];
+  if (!state_ || !active) throw new Error("当前不在普通地图中");
+  const core = holder[mcfg.core];
+  if (!core) throw new Error("实体世界还没就绪");
+  const manager = typeof core[mcfg.manager] === "function" ? core[mcfg.manager]() : null;
+  const units = manager && typeof manager[mcfg.container] === "function" ? manager[mcfg.container]() : null;
+  if (!units || typeof units[mcfg.each] !== "function") throw new Error("地图单位还没加载完成");
+  let component: any = null;
+  if (mcfg.component) {
+    try {
+      component = w.System.get("chunks:///_virtual/" + mcfg.component + ".ts")[mcfg.component];
+    } catch (_) {
+      component = null;
+    }
+  }
+  return { map, mcfg, holder, core, units, component, state: state_, active };
+}
+
+function mapIsNormal(ctx: any): boolean {
+  const mcfg = ctx.mcfg;
+  if (!ctx.core || !ctx.state) return false;
+  if (mcfg.changing && ctx.holder[mcfg.changing]) return false;
+  if (ctx.holder[mcfg.scene] !== ctx.state) return false;
+  return true;
+}
+
+function unitInfo(unit: any, ctx: any, matchers: any) {
+  const cfgm = ctx.mcfg;
+  const u = cfgm.unit;
+  if (!unit || (u.monster && typeof unit[u.monster] === "function" && unit[u.monster]() !== true)) return null;
+  const attr = u.attribute ? unit[u.attribute] : null;
+  if (attr && u.server && attr[u.server] === true) return null;
+  if (ctx.component && u.has && u.index && ctx.core && typeof ctx.core[u.has] === "function"
+    && ctx.core[u.has](unit[u.index], ctx.component)) return null;
+  if (u.camp && cfgm.camps && unit[u.camp] !== cfgm.camps.monster) return null;
+  const tag = typeof unit[u.tag] === "string" ? unit[u.tag] : "";
+  const point = unit[u.point] || {};
+  const template = unit[u.template];
+  const name = String(point.name || "");
+  const text = (tag + " " + name + " " + String(point.pointID || "")).toLowerCase();
+  let isBoss = false;
+  if (matchers.keywords.some((word: string) => text.indexOf(word.toLowerCase()) >= 0)) isBoss = true;
+  if (!isBoss && matchers.ids.some((id: string) => String(template) === String(id) || text.indexOf(String(id).toLowerCase()) >= 0)) isBoss = true;
+  if (!isBoss) {
+    try {
+      const hpMethod = rn(ctx.map, "NXDX");
+      const hp = typeof unit[hpMethod] === "function" ? Number(unit[hpMethod]()) : NaN;
+      if (Number.isFinite(hp) && hp >= matchers.minHp) isBoss = true;
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  const entity = unit[u.entity] !== undefined && unit[u.entity] !== null ? unit[u.entity] : unit[u.id];
+  if (entity === undefined || entity === null) return null;
+  let dead = false;
+  try {
+    dead = u.dead && typeof unit[u.dead] === "function" ? Boolean(unit[u.dead]()) : false;
+  } catch (_) {
+    dead = false;
+  }
+  return { kind: isBoss ? "boss" : "mob", entity, name: name || tag, dead, unit };
+}
+
+async function mapEnter() {
+  const ctx = mapRuntime();
+  const mcfg = ctx.mcfg;
+  const normal = mcfg.state ? ctx.holder[mcfg.state] : null;
+  const mapId = normal && mcfg.mapId ? normal[mcfg.mapId] : null;
+  if (mapId === undefined || mapId === null) throw new Error("拿不到当前地图编号");
+  mapState.entering = true;
+  mapState.lastEnterAt = now();
+  const kind = mapState.pendingKind;
+  const label = kind === "boss" ? "BOSS" : "小怪";
+  try {
+    const ok = await fastEnterMap(ctx.holder, mcfg, mapId);
+    if (ok !== true) {
+      mapState.entering = false;
+      mapState.pendingKind = "";
+      mapState.reloadFails += 1;
+      const waitMs = Math.min(30000, 10000 * mapState.reloadFails);
+      mapState.bossAt = now() + waitMs;
+      mapState.mobAt = now() + waitMs;
+      const msg = "重进地图没生效，" + Math.round(waitMs / 1000) + " 秒后重试";
+      mapState.mob.reason = msg;
+      mapState.boss.reason = msg;
+      return;
+    }
+    mapState.reloadFails = 0;
+    mapState.deathSince = Object.create(null);
+    mapState.enterBlocked = false;
+    mapState.mob.reason = label + "死亡后已重新进入地图 " + mapId;
+    mapState.boss.reason = label + "死亡后已重新进入地图 " + mapId;
+  } catch (cause) {
+    mapState.entering = false;
+    mapState.pendingKind = "";
+    const text = "重新进图失败：" + msgOf(cause);
+    mapState.mob.reason = text;
+    mapState.boss.reason = text;
+  } finally {
+    mapState.entering = false;
+    mapState.pendingKind = "";
+  }
+}
+
+function tickMap() {
+  const mobOn = mapState.mob.enabled;
+  const bossOn = mapState.boss.enabled;
+  if (!mobOn && !bossOn) return;
+  let ctx: any;
+  try {
+    ctx = mapRuntime();
+  } catch (cause) {
+    const text = "等待地图：" + msgOf(cause);
+    if (mobOn) mapState.mob.reason = text;
+    if (bossOn) mapState.boss.reason = text;
+    return;
+  }
+  if (!mapIsNormal(ctx)) {
+    mapState.deathSince = Object.create(null);
+    mapState.mobAt = 0;
+    mapState.bossAt = 0;
+    return;
+  }
+  const matchers = bossMatchers(ctx.mcfg);
+  const nowMs = now();
+  const seen: Record<string, any> = Object.create(null);
+  ctx.units[ctx.mcfg.each]((_index: number, unit: any) => {
+    let info: any = null;
+    try {
+      info = unitInfo(unit, ctx, matchers);
+    } catch (_) {
+      info = null;
+    }
+    if (info) seen[info.entity] = info;
+    return false;
+  });
+  let bossAt = 0;
+  let mobAt = 0;
+  let bossName = "";
+  for (const entity of Object.keys(seen)) {
+    const info = seen[entity];
+    if (!info.dead) {
+      delete mapState.deathSince[entity];
+      delete mapState.deadCounted[entity];
+      delete mapState.handled[entity];
+      continue;
+    }
+    if (mapState.handled[entity]) continue;
+    if (!mapState.deadCounted[entity]) {
+      mapState.deadCounted[entity] = true;
+      if (info.kind === "boss") {
+        mapState.kills.boss += 1;
+        bossName = info.name;
+      } else {
+        mapState.kills.mob += 1;
+      }
+    }
+    if (mapState.deathSince[entity] === undefined) mapState.deathSince[entity] = nowMs;
+    const seconds = Math.max(1, info.kind === "boss" ? mapState.boss.seconds : mapState.mob.seconds);
+    const due = mapState.deathSince[entity] + seconds * 1000;
+    if (info.kind === "boss") {
+      if (!bossAt || due < bossAt) bossAt = due;
+      if (!bossName) bossName = info.name;
+    } else if (!mobAt || due < mobAt) mobAt = due;
+  }
+  for (const entity of Object.keys(mapState.deathSince)) if (!seen[entity]) delete mapState.deathSince[entity];
+  for (const entity of Object.keys(mapState.deadCounted)) if (!seen[entity]) delete mapState.deadCounted[entity];
+  mapState.lastBossName = bossName;
+  mapState.bossAt = bossAt;
+  mapState.mobAt = mobAt;
+  if (bossAt && bossOn) {
+    mapState.pendingKind = "boss";
+    mapState.boss.reason = `BOSS「${bossName || "未知"}」已死亡，${Math.max(0, Math.ceil((bossAt - nowMs) / 1000))} 秒后重进地图`;
+  }
+  if (mobAt && mobOn && !bossAt) {
+    mapState.pendingKind = mapState.pendingKind || "mob";
+    mapState.mob.reason = `小怪已死亡，${Math.max(0, Math.ceil((mobAt - nowMs) / 1000))} 秒后重进地图`;
+  }
+  if (mapState.entering && now() - mapState.lastEnterAt > 20000) {
+    mapState.entering = false;
+    mapState.pendingKind = "";
+    mapState.bossAt = 0;
+    mapState.mobAt = 0;
+  }
+  if (!mapState.entering) {
+    const bossDue = bossOn && mapState.bossAt && now() >= mapState.bossAt;
+    const mobDue = mobOn && mapState.mobAt && now() >= mapState.mobAt;
+    if (bossDue || mobDue) {
+      mapState.mobAt = 0;
+      mapState.bossAt = 0;
+      if (!mapState.enterBlocked) {
+        if (!mapState.pendingKind) mapState.pendingKind = bossDue ? "boss" : "mob";
+        const pendingKind = mapState.pendingKind;
+        for (const entity of Object.keys(mapState.deadCounted)) {
+          if (seen[entity] && seen[entity].dead) mapState.handled[entity] = true;
+        }
+        void mapEnter().then(() => {
+          if (pendingKind) {
+            const kills = `（今日小怪 ${mapState.kills.mob} / BOSS ${mapState.kills.boss}）`;
+            if (mobOn && mapState.mob.reason.indexOf("失败") < 0) mapState.mob.reason = `监控中：小怪死亡后 ${mapState.mob.seconds} 秒重进地图${kills}`;
+            if (bossOn && mapState.boss.reason.indexOf("失败") < 0) mapState.boss.reason = `监控中：BOSS 死亡后 ${mapState.boss.seconds} 秒重进地图${kills}`;
+          }
+        });
+      }
+    }
+  }
+  if (!mapState.entering) {
+    const kills = `（今日小怪 ${mapState.kills.mob} / BOSS ${mapState.kills.boss}）`;
+    if (mobOn && (!mapState.mob.reason || mapState.mob.reason.indexOf("失败") < 0)) {
+      mapState.mob.reason = mapState.mobAt
+        ? `小怪已死亡，${Math.max(0, Math.ceil((mapState.mobAt - now()) / 1000))} 秒后重进地图`
+        : `监控中：小怪死亡后 ${mapState.mob.seconds} 秒重进地图${kills}`;
+    }
+    if (bossOn && (!mapState.boss.reason || mapState.boss.reason.indexOf("失败") < 0)) {
+      mapState.boss.reason = mapState.bossAt
+        ? `BOSS 已死亡，${Math.max(0, Math.ceil((mapState.bossAt - now()) / 1000))} 秒后重进地图`
+        : `监控中：BOSS 死亡后 ${mapState.boss.seconds} 秒重进地图${kills}`;
+    }
+  }
+}
+
+function resetMapTimer() {
+  if (mapState.timer) {
+    clearInterval(mapState.timer);
+    mapState.timer = 0;
+  }
+  if (!mapState.mob.enabled && !mapState.boss.enabled) return;
+  mapState.timer = window.setInterval(() => {
+    if (!mapState.mob.enabled && !mapState.boss.enabled) return;
+    try {
+      tickMap();
+      pushState();
+    } catch (_) {
+      /* ignore */
+    }
+  }, 500);
+}
+
+function stopMap() {
+  mapState.mob.enabled = false;
+  mapState.boss.enabled = false;
+  mapState.mobAt = 0;
+  mapState.bossAt = 0;
+  mapState.deathSince = Object.create(null);
+  mapState.pendingKind = "";
+  mapState.mob.reason = "已关闭";
+  mapState.boss.reason = "已关闭";
+  resetMapTimer();
+}
+
+/* ============================== 自动开宝箱 ============================== */
+
+const chest = {
+  enabled: false,
+  count: 0,
+  busy: false,
+  nextAt: 0,
+  reason: "已关闭",
+  timer: 0,
+  service: null as any,
+  scope: "",
+  done: Object.create(null) as Record<string, any>,
+  retry: Object.create(null) as Record<string, number>,
+  fails: Object.create(null) as Record<string, number>,
+  funcScanAt: 0,
+  funcBusy: false,
+  funcUntil: 0,
+  closeUntil: 0,
+  move: null as any,
+};
+
+function chestMapping() {
+  const build = detectBuild();
+  const m = build ? mappingForBuild(build) : null;
+  if (!m || !m.chest) throw new Error("当前版本还没有自动宝箱映射");
+  return m.chest;
+}
+
+function chestService() {
+  const info = chestMapping();
+  const openName = info.open || "OUSX";
+  if (chest.service && typeof chest.service[openName] === "function") return chest.service;
+  const moduleName = info.registryModule || "chunks:///_virtual/LTID.ts";
+  const registryName = info.registry || "LTID";
+  const module = w.System && typeof w.System.get === "function" ? w.System.get(moduleName) : null;
+  const registry = module && typeof module[registryName] === "function" ? module[registryName]() : null;
+  const serviceName = info.service || "AUYX";
+  const service = registry && typeof registry.get === "function" ? registry.get(serviceName) : null;
+  if (!service || typeof service[openName] !== "function") throw new Error("当前版本没有找到自动宝箱服务（" + serviceName + "）");
+  chest.service = service;
+  return service;
+}
+
+function chestContext() {
+  const mcfg = mapConfig();
+  const info = chestMapping();
+  const holder = w[mcfg.holder];
+  const view = holder && holder[mcfg.scene];
+  if (!view) throw new Error("还没进入地图");
+  const mapId = Number(view[mcfg.mapId]);
+  const locHolder = info.locHolder || "LXVH";
+  const locKey = info.locId || "VGHO";
+  const loc = view[locHolder];
+  const locId = Number(loc && loc[locKey]);
+  if (!mapId || !locId) throw new Error("当前地图位置还没就绪");
+  return { mapId, locId, view };
+}
+
+function ensureChestScope(ctx: any) {
+  const key = ctx.mapId + ":" + ctx.locId;
+  if (key === chest.scope) return;
+  chest.scope = key;
+  chest.closeUntil = 0;
+  chest.done = Object.create(null);
+  chest.retry = Object.create(null);
+  chest.fails = Object.create(null);
+}
+
+function chestPlayerPos(view: any) {
+  try {
+    const mcfg = mapConfig();
+    const ctrl = view && view[mcfg.playerCtrl || rn(currentMap(), "ZSQK")];
+    const posFn = ctrl && ctrl[mcfg.playerPos || rn(currentMap(), "QFJJ")];
+    if (typeof posFn === "function") {
+      const p = posFn.call(ctrl);
+      if (p && Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y))) return { x: Number(p.x), y: Number(p.y) };
+    }
+  } catch (_) {
+    /* fallback */
+  }
+  try {
+    const ctx = mapRuntime();
+    let found: any = null;
+    ctx.units[ctx.mcfg.each]((_i: number, unit: any) => {
+      if (unit && Number(unit[ctx.mcfg.unit.template]) === 1) {
+        found = {
+          x: Number(unit[ctx.mcfg.unit.x]),
+          y: Number(unit[ctx.mcfg.unit.y]),
+        };
+        return true;
+      }
+      return false;
+    });
+    return found;
+  } catch (_) {
+    return null;
+  }
+}
+
+function chestWorldPos(point: any, tiled: any) {
+  if (!point) return null;
+  const x = Number(point.x);
+  const y = Number(point.y);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  if (point.initPos) return { x, y };
+  let info: any = {};
+  try {
+    info = chestMapping();
+  } catch (_) {
+    info = {};
+  }
+  const scaleKey = info.tileScale || "STOR";
+  const zeroKey = info.tileZero || "ZHCQ";
+  const scale = Number(tiled && tiled[scaleKey]) || 0.8333333333333334;
+  const zero = Number(tiled && tiled[zeroKey]) || 0;
+  return { x: (x - y) * scale, y: zero - (x + y) / 2 };
+}
+
+function chestServerPoints(ctx: any, service: any, info: any, prefix: string) {
+  const store = service[info.store || "CCXU"];
+  const points = store && store[info.storeName || "SSUP"];
+  const mapName = info.pointsMap || "MVLO";
+  const map = points && points[mapName];
+  if (!map || typeof map.get !== "function") return [];
+  const byLoc = map.get(ctx.mapId);
+  if (!byLoc || typeof byLoc.get !== "function") return [];
+  const list = byLoc.get(ctx.locId) || [];
+  const tiled = ctx.view[info.tiled || "JRQV"] && ctx.view[info.tiled || "JRQV"][info.tiledMap || "BIAY"];
+  const player = chestPlayerPos(ctx.view);
+  const pointKey = info.pointId || "PRQZ";
+  const out: any[] = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const entry = list[i];
+    if (!entry) continue;
+    const pid = String(entry.pointID || entry[pointKey] || "");
+    if (!prefix || pid.indexOf(prefix) !== 0) continue;
+    const wp = chestWorldPos(entry, tiled);
+    const dist = wp && player ? Math.hypot(wp.x - player.x, wp.y - player.y) : null;
+    out.push({ pid, entry, wp, dist });
+  }
+  return out;
+}
+
+function chestResultCode(res: any): number | null {
+  if (!res || typeof res !== "object") return null;
+  let wrapKey = "HONC";
+  let codeKey = "YEFP";
+  try {
+    const m = currentMap();
+    const resp = m && m.redPacket && m.redPacket.response;
+    if (resp) {
+      wrapKey = resp.wrapper || wrapKey;
+      codeKey = resp.code || codeKey;
+    }
+  } catch (_) {
+    /* defaults */
+  }
+  const honc = res[wrapKey];
+  if (!honc || typeof honc !== "object") return null;
+  const code = Number(honc[codeKey]);
+  return Number.isFinite(code) ? code : null;
+}
+
+function chestStopMove() {
+  chest.move = null;
+  try {
+    const info = chestMapping();
+    const mcfg = mapConfig();
+    const holder = w[mcfg.holder];
+    const name = info.move || "UUPR";
+    if (holder && typeof holder[name] === "function") holder[name](0);
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+function chestFindNode(name: string, activeOnly: boolean): any {
+  try {
+    const cc = w.cc;
+    const scene = cc && cc.director && cc.director.getScene();
+    if (!scene) return null;
+    const stack: any[] = [scene];
+    while (stack.length) {
+      const n = stack.pop();
+      if (!n) continue;
+      if (n.name === name && (!activeOnly || n.activeInHierarchy)) return n;
+      const kids = n.children || [];
+      for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+    }
+  } catch (_) {
+    /* ignore */
+  }
+  return null;
+}
+
+function chestFindPreview(fc: any): any {
+  const node = chestFindNode(fc.preview || "FunctionChestPreviewView", true);
+  if (!node) return null;
+  const method = fc.claimMethod || "KLJN";
+  const comps = node._components || [];
+  for (let i = 0; i < comps.length; i += 1) {
+    if (comps[i] && typeof comps[i][method] === "function") return comps[i];
+  }
+  return null;
+}
+
+function chestFindButton(fc: any, info: any): any {
+  const view = chestFindNode(fc.buttonView || "MapButtonView", true);
+  if (!view) return null;
+  const mcfg = mapConfig();
+  const unitKey = info.buttonUnit || "HJZR";
+  const attrKey = (mcfg.unit && mcfg.unit.attribute) || "EJOX";
+  const funcKey = info.unitFunctionId || "TEQN";
+  const prefix = fc.buttonPrefix || "BuildingButton";
+  const compName = fc.buttonComponent || "WHQK";
+  const funcId = Number(fc.functionId) || 0;
+  const kids = view.children || [];
+  for (let i = 0; i < kids.length; i += 1) {
+    const n = kids[i];
+    if (!n || String(n.name).indexOf(prefix) !== 0 || !n.activeInHierarchy) continue;
+    let comp: any = null;
+    const comps = n._components || [];
+    for (let j = 0; j < comps.length; j += 1) {
+      try {
+        if (w.cc.js.getClassName(comps[j]) === compName) {
+          comp = comps[j];
+          break;
+        }
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    const unit = comp && comp[unitKey];
+    if (!comp || !unit) continue;
+    let qhuf = 0;
+    try {
+      qhuf = Number(unit[attrKey] && unit[attrKey][funcKey]) || 0;
+    } catch (_) {
+      /* ignore */
+    }
+    if (funcId && qhuf !== funcId) continue;
+    const btnNode = (n.children || []).find((k: any) => k && k.name === "Button") || n;
+    return { node: btnNode, parent: n, unit };
+  }
+  return null;
+}
+
+function chestCloseRewardPopup(info: any): boolean {
+  const rewardCls = info.rewardView || "XQYC";
+  const closeMethod = info.rewardClose || "QRBE";
+  const modal = chestFindNode("Modal_RewardDisplayView", true);
+  if (modal) {
+    const comps = modal._components || [];
+    let btn: any = null;
+    for (let i = 0; i < comps.length; i += 1) {
+      try {
+        if (w.cc.js.getClassName(comps[i]) === "cc.Button") {
+          btn = comps[i];
+          break;
+        }
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    try {
+      modal.emit("click", btn || modal);
+      return true;
+    } catch (_) {
+      /* next */
+    }
+  }
+  const reward = chestFindNode("RewardDisplayView", true);
+  if (reward) {
+    const comps = reward._components || [];
+    let comp: any = null;
+    for (let i = 0; i < comps.length; i += 1) {
+      try {
+        if (w.cc.js.getClassName(comps[i]) === rewardCls) {
+          comp = comps[i];
+          break;
+        }
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    try {
+      if (comp && typeof comp[closeMethod] === "function") comp[closeMethod]();
+      else reward.emit("click", comp || reward);
+      return true;
+    } catch (_) {
+      /* next */
+    }
+  }
+  const popup = chestFindNode("Popup", true);
+  if (!popup) return false;
+  const skip: Record<string, boolean> = { TopView: true, SaveArea: true, FunctionChestPreviewView: true };
+  const words = ["确定", "确认", "继续", "点击继续", "关闭", "好的", "知道了", "点击关闭"];
+  const views = popup.children || [];
+  for (let v = 0; v < views.length; v += 1) {
+    const view = views[v];
+    if (!view || !view.activeInHierarchy || skip[view.name]) continue;
+    let hit: any = null;
+    let fallback: any = null;
+    const stack: any[] = [view];
+    let guard = 0;
+    while (stack.length && guard < 600) {
+      guard += 1;
+      const n = stack.pop();
+      if (!n || n.activeInHierarchy === false) continue;
+      const comps = n._components || [];
+      for (let i = 0; i < comps.length; i += 1) {
+        let cls = "";
+        try {
+          cls = w.cc.js.getClassName(comps[i]);
+        } catch (_) {
+          cls = "";
+        }
+        if (cls === "cc.Button" && !fallback) fallback = { node: n, comp: comps[i] };
+        if (cls === "cc.Label") {
+          const text = String(comps[i].string || "").trim();
+          if (words.indexOf(text) >= 0) {
+            hit = n;
+            break;
+          }
+        }
+      }
+      if (hit) break;
+      const kids = n.children || [];
+      for (let j = 0; j < kids.length; j += 1) stack.push(kids[j]);
+    }
+    let target: any = null;
+    if (hit) {
+      let p = hit;
+      let btn: any = null;
+      while (p && p !== popup) {
+        const cs = p._components || [];
+        for (let i = 0; i < cs.length; i += 1) {
+          try {
+            if (w.cc.js.getClassName(cs[i]) === "cc.Button") {
+              btn = cs[i];
+              break;
+            }
+          } catch (_) {
+            /* ignore */
+          }
+        }
+        if (btn) break;
+        p = p.parent;
+      }
+      target = { node: (btn && btn.node) || hit, comp: btn || null };
+    } else if (fallback && /Reward|Result|Award|Obtain|Chest|Tips/i.test(String(view.name))) {
+      target = fallback;
+    }
+    if (target) {
+      try {
+        target.node.emit("click", target.comp || target.node);
+        return true;
+      } catch (_) {
+        /* next */
+      }
+    }
+  }
+  return false;
+}
+
+function tickFunctionChest(service: any, info: any): boolean {
+  const fc = info.functionChest;
+  if (!fc) return false;
+  const ts = now();
+  if (chest.funcBusy && ts > chest.funcUntil) chest.funcBusy = false;
+  if (ts < chest.closeUntil) {
+    if (!chest.funcBusy && chestCloseRewardPopup(info)) chest.closeUntil = now() + 600;
+    return true;
+  }
+  if (ts < chest.funcScanAt) return chest.funcBusy;
+  chest.funcScanAt = ts + 350;
+  if (chest.funcBusy) return true;
+  const exhaustedName = info.exhausted || "CQNO";
+  const preview = chestFindPreview(fc);
+  if (preview) {
+    if (typeof service[exhaustedName] === "function") {
+      try {
+        if (service[exhaustedName]()) {
+          chest.reason = "宝箱次数已用完";
+          return true;
+        }
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    let method = fc.claimMethod || "KLJN";
+    let doubled = false;
+    try {
+      const dbl = preview[fc.doubleButton || "QXRJ"];
+      if (dbl && dbl.node && dbl.node.activeInHierarchy) {
+        method = fc.doubleMethod || "ODGK";
+        doubled = true;
+      }
+    } catch (_) {
+      doubled = false;
+    }
+    chest.funcBusy = true;
+    chest.funcUntil = ts + Math.max(5000, Number(fc.claimTimeoutMs) || 20000);
+    chest.reason = doubled ? "正在双倍领取宝箱…" : "正在领取宝箱…";
+    Promise.resolve(preview[method]())
+      .then(() => {
+        chest.count += 1;
+        chest.reason = (doubled ? "已双倍领取宝箱（" : "已领取宝箱（") + chest.count + " 次）";
+        chest.funcBusy = false;
+        chest.closeUntil = now() + 3500;
+        pushState();
+      })
+      .catch((cause) => {
+        chest.funcBusy = false;
+        chest.closeUntil = now() + 2000;
+        chest.reason = "领取宝箱失败：" + msgOf(cause);
+        pushState();
+      });
+    return true;
+  }
+  if (typeof service[exhaustedName] === "function") {
+    try {
+      if (service[exhaustedName]()) {
+        chest.reason = "宝箱次数已用完";
+        return true;
+      }
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  const btn = chestFindButton(fc, info);
+  if (btn) {
+    if (ts < chest.nextAt) return true;
+    chest.nextAt = ts + Math.max(600, Number(fc.intervalMs) || 1200);
+    try {
+      const comps = btn.node._components || [];
+      let btnComp: any = null;
+      for (let i = 0; i < comps.length; i += 1) {
+        try {
+          if (w.cc.js.getClassName(comps[i]) === "cc.Button") {
+            btnComp = comps[i];
+            break;
+          }
+        } catch (_) {
+          /* ignore */
+        }
+      }
+      btn.node.emit("click", btnComp || btn.node);
+      chest.reason = "发现宝箱按钮，已点击";
+    } catch (cause) {
+      chest.reason = "点宝箱按钮失败：" + msgOf(cause);
+    }
+    return true;
+  }
+  return false;
+}
+
+function tickChest() {
+  if (!chest.enabled) return;
+  let service: any;
+  let ctx: any;
+  let info: any;
+  try {
+    info = chestMapping();
+    service = chestService();
+    ctx = chestContext();
+  } catch (cause) {
+    chestStopMove();
+    chest.reason = "等待地图：" + msgOf(cause);
+    return;
+  }
+  ensureChestScope(ctx);
+  try {
+    if (tickFunctionChest(service, info)) {
+      chestStopMove();
+      return;
+    }
+  } catch (_) {
+    /* ignore */
+  }
+  const openRadius = Math.max(10, Number(info.openRadius) || 45);
+  // 惊喜宝箱
+  try {
+    const prefix = info.surprisePrefix || "SurpriseChest";
+    const list = chestServerPoints(ctx, service, info, prefix);
+    const radius = Math.max(1, Number(info.surpriseRadius) || 320);
+    let best: any = null;
+    const ts = now();
+    for (const item of list) {
+      if (chest.done[item.pid]) continue;
+      if (chest.retry[item.pid] && chest.retry[item.pid] > ts) continue;
+      if (item.dist === null) continue;
+      if (!best || item.dist < best.dist) best = { pklj: item.pid, dist: item.dist, within: item.dist <= radius };
+    }
+    if (best) {
+      if (best.dist <= openRadius) {
+        chestStopMove();
+        if (chest.busy || now() < chest.nextAt) return;
+        chest.nextAt = now() + Math.max(2000, Number(info.intervalMs) || 8000);
+        chest.busy = true;
+        chest.reason = "正在开宝箱（惊喜宝箱）…";
+        try {
+          const pending = service[info.open || "PHMN"](ctx.mapId, ctx.locId);
+          chest.count += 1;
+          chest.busy = false;
+          chest.retry[best.pklj] = now() + 15000;
+          chest.reason = "已发送开宝箱请求（" + chest.count + " 次）";
+          if (pending && typeof pending.then === "function") {
+            pending.then((res: any) => {
+              const code = chestResultCode(res);
+              if (code === null) chest.reason = "已尝试开启宝箱（" + chest.count + " 次）";
+              else if (code === 0) chest.reason = "已开启宝箱（" + chest.count + " 次）";
+              else chest.reason = "开宝箱失败：错误码 " + code;
+              pushState();
+            }, (cause: unknown) => {
+              chest.reason = "开宝箱失败：" + msgOf(cause);
+              pushState();
+            });
+          }
+        } catch (cause) {
+          chest.busy = false;
+          chest.reason = "开宝箱失败：" + msgOf(cause);
+        }
+        return;
+      }
+      chestStopMove();
+      chest.reason = "惊喜宝箱距离 " + Math.round(best.dist) + "（不会移动人物）";
+      return;
+    }
+  } catch (_) {
+    /* ignore */
+  }
+  chestStopMove();
+  // 服务端普通宝箱
+  let target: any = null;
+  try {
+    const store = service[info.store || "DKFM"];
+    const points = store && store[info.storeName || "PWZB"];
+    const prefix = info.pointPrefix || "chest";
+    const pointKey = info.pointId || "PRQZ";
+    const ts = now();
+    const pick = (list: any) => {
+      if (!list || !list.length) return null;
+      for (let i = 0; i < list.length; i += 1) {
+        const entry = list[i];
+        if (!entry || entry.visible === false) continue;
+        const pid = String(entry.pointID || entry[pointKey] || "");
+        if (!pid || pid.indexOf(prefix) !== 0) continue;
+        if (chest.done[pid]) continue;
+        if (chest.retry[pid] && chest.retry[pid] > ts) continue;
+        const openedName = info.opened || "GPWQ";
+        if (typeof service[openedName] === "function" && service[openedName](ctx.mapId, pid)) continue;
+        const id = Number(pid.slice(prefix.length));
+        if (!Number.isFinite(id) || id <= 0) continue;
+        return { pklj: pid, zskd: id, source: "server" };
+      }
+      return null;
+    };
+    const mapName = info.pointsMap || "BOHO";
+    const map = points && points[mapName];
+    if (map && typeof map.get === "function") {
+      const byLoc = map.get(ctx.mapId);
+      if (byLoc && typeof byLoc.get === "function") target = pick(byLoc.get(ctx.locId));
+    }
+    if (!target) {
+      const atName = info.pointsAt || "JHDK";
+      if (points && typeof points[atName] === "function") {
+        let list: any = null;
+        try {
+          list = points[atName](ctx.mapId, ctx.locId);
+        } catch (_) {
+          list = null;
+        }
+        target = pick(list);
+      }
+    }
+  } catch (_) {
+    target = null;
+  }
+  // 地图本地宝箱点
+  if (!target) {
+    try {
+      const guide = ctx.view[info.guide || "BPKM"];
+      const points = guide && guide[info.points || "RTHG"];
+      const list = points && typeof points.get === "function" ? points.get(ctx.locId) || [] : [];
+      const tiled = ctx.view[info.tiled || "JRQV"] && ctx.view[info.tiled || "JRQV"][info.tiledMap || "JALV"];
+      const player = chestPlayerPos(ctx.view);
+      const openedName = info.opened || "GPWQ";
+      const pointKey = info.pointId || "PRQZ";
+      const posKey = info.worldPos || "PJPC";
+      const idKey = info.interactId || "RDVO";
+      const radius = Math.max(1, Number(info.radius) || 320);
+      const ts = now();
+      let best: any = null;
+      for (const entry of list) {
+        const pklj = entry[pointKey];
+        if (!pklj || chest.done[pklj]) continue;
+        if (chest.retry[pklj] && chest.retry[pklj] > ts) continue;
+        if (typeof service[openedName] === "function" && service[openedName](ctx.mapId, pklj)) continue;
+        const wp = chestWorldPos(entry[posKey], tiled);
+        if (!wp || !player) continue;
+        const dist = Math.hypot(wp.x - player.x, wp.y - player.y);
+        if (dist <= radius && (!best || dist < best.dist)) best = { pklj, zskd: entry[idKey], dist, source: "local" };
+      }
+      if (best) target = best;
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  if (!target) {
+    chest.reason = "监控中：当前地图暂时没有宝箱";
+    return;
+  }
+  if (chest.busy || now() < chest.nextAt) return;
+  chest.nextAt = now() + Math.max(2000, Number(info.intervalMs) || 8000);
+  chest.busy = true;
+  chest.reason = "正在开宝箱（" + target.pklj + "）…";
+  try {
+    const pending = service[info.interact || "AIYE"](target.zskd, ctx.mapId, ctx.locId);
+    chest.count += 1;
+    chest.busy = false;
+    if (target.source === "server") chest.retry[target.pklj] = now() + 15000;
+    else chest.done[target.pklj] = 1;
+    chest.reason = "已发送开宝箱请求（" + target.pklj + "）";
+    if (pending && typeof pending.then === "function") {
+      pending.then((res: any) => {
+        const code = chestResultCode(res);
+        if (code === null) chest.reason = "已尝试开启宝箱（" + chest.count + " 次）";
+        else if (code === 0) chest.reason = "已开启宝箱（" + chest.count + " 次）";
+        else {
+          delete chest.done[target.pklj];
+          chest.fails[target.pklj] = (chest.fails[target.pklj] || 0) + 1;
+          if (chest.fails[target.pklj] >= 3) chest.done[target.pklj] = 1;
+          chest.retry[target.pklj] = now() + 60000;
+          chest.reason = "开宝箱失败：错误码 " + code;
+        }
+        pushState();
+      }, (cause: unknown) => {
+        delete chest.done[target.pklj];
+        chest.fails[target.pklj] = (chest.fails[target.pklj] || 0) + 1;
+        if (chest.fails[target.pklj] >= 3) chest.done[target.pklj] = 1;
+        chest.retry[target.pklj] = now() + 60000;
+        chest.reason = "开宝箱失败：" + msgOf(cause);
+        pushState();
+      });
+    }
+  } catch (cause) {
+    chest.busy = false;
+    chest.reason = "开宝箱失败：" + msgOf(cause);
+  }
+}
+
+function resetChestTimer() {
+  if (chest.timer) {
+    clearInterval(chest.timer);
+    chest.timer = 0;
+  }
+  if (!chest.enabled) {
+    chestStopMove();
+    return;
+  }
+  chest.nextAt = 0;
+  chest.funcScanAt = 0;
+  chest.timer = window.setInterval(() => {
+    if (!chest.enabled) return;
+    try {
+      tickChest();
+      pushState();
+    } catch (cause) {
+      chest.reason = "宝箱异常：" + msgOf(cause);
+    }
+  }, 500);
+}
+
+/* ============================== 快速抢红包 ============================== */
+
+interface RedCtx {
+  map: any;
+  reg: Map<string, any>;
+  redPacket: any;
+  chat: any;
+  hub: any;
+  redCfg: any;
+  chatCfg: any;
+  statusCodes: any;
+  build: string;
+  system: any;
+  cacheKey: string;
+  limitFields: string[];
+}
+
+const GAP_MODES: Record<string, [number, number]> = {
+  "1-10": [1, 10],
+  "10-50": [10, 50],
+  "50-100": [50, 100],
+  "100-200": [100, 200],
+};
+const RED_SEEN_MAX = 600;
+const RED_SCAN_MSG = 100;
+const CLAIM_QUEUE_MAX = 64;
+const CLAIM_TIMEOUT_MS = 2000;
+const CLAIM_TOOFAST_BACKOFF_MS = 300;
+
+const red = {
+  enabled: false,
+  ctx: null as RedCtx | null,
+  timer: 0,
+  reason: "已关闭",
+  gapMode: "100-200",
+  channels: { world: true, cross: true, guild: true },
+  seen: Object.create(null) as Record<string, number>,
+  claims: Object.create(null) as Record<string, any>,
+  infos: Object.create(null) as Record<string, any>,
+  chanOf: Object.create(null) as Record<string, string>,
+  queue: [] as Array<{ info: any; id: string; fromEvent: boolean; urgent: boolean }>,
+  pending: 0,
+  pumpTimer: 0,
+  nextClaimAt: 0,
+  tooFastUntil: 0,
+  lastCode: 0,
+  day: "",
+  role: "",
+  today: 0,
+  green: 0,
+  greenSeen: 0,
+  greenUntil: 0,
+  credited: Object.create(null) as Record<string, boolean>,
+  handlers: null as Array<{ event: number; handler: any }> | null,
+  owner: {},
+  event: false,
+  subscribed: false,
+  eventCount: 0,
+  chatSig: [] as any[],
+  chatPackets: [] as any[],
+  nextCacheAt: 0,
+  receiveHooked: false,
+  sendHooked: false,
+};
+
+const RED_EVENT_ADD = "ACTIVITY_RED_PACKET_ADD_PACKET";
+const RED_EVENT_OPEN = "ACTIVITY_RED_PACKET_OPEN_LIST";
+
+function redRoleId(): string {
+  try {
+    const stored = localStorage.getItem("RoleID") || localStorage.getItem("roleId") || "";
+    if (stored && stored.trim()) return stored.trim();
+    const openId = localStorage.getItem("OpenID") || localStorage.getItem("openId") || "";
+    return openId.trim();
+  } catch (_) {
+    return "";
+  }
+}
+
+function redStoreKey(): string {
+  return "zz_red_daily_v2:" + (red.role || redRoleId() || "default");
+}
+
+function loadRedDay() {
+  const role = redRoleId();
+  red.role = role;
+  const d = new Date();
+  const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  try {
+    const raw = localStorage.getItem(redStoreKey());
+    const saved = raw ? JSON.parse(raw) : null;
+    if (saved && saved.date === day) {
+      red.day = day;
+      red.today = Number(saved.today) || 0;
+      red.green = Number(saved.green) || 0;
+    } else {
+      red.day = day;
+      red.today = 0;
+      red.green = 0;
+    }
+  } catch (_) {
+    red.day = day;
+  }
+  red.greenSeen = greenBalance() ?? red.greenSeen;
+}
+
+function saveRedDay() {
+  try {
+    localStorage.setItem(redStoreKey(), JSON.stringify({ date: red.day, today: red.today, green: red.green }));
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+function rollRedDay() {
+  const d = new Date();
+  const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  if (day !== red.day) {
+    red.day = day;
+    red.today = 0;
+    red.green = 0;
+    red.seen = Object.create(null);
+    red.greenSeen = greenBalance() ?? 0;
+    saveRedDay();
+  }
+}
+
+function greenBalance(): number | null {
+  try {
+    const map = currentMap();
+    const g = map && map.gacha;
+    if (!g || !g.refresh) return null;
+    const mod = w.System && typeof w.System.get === "function" ? w.System.get(g.holderModule) : null;
+    const holder = mod && g.holder ? mod[g.holder] : null;
+    const svc = holder && holder[g.refresh.balanceService];
+    const read = svc && svc[g.refresh.balance];
+    if (typeof read !== "function") return null;
+    const value = Number(read.call(svc, g.refresh.greenPid || 88));
+    return Number.isFinite(value) ? value : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function syncGreen() {
+  const balance = greenBalance();
+  if (balance === null) return;
+  const delta = balance - red.greenSeen;
+  red.greenSeen = balance;
+  if (delta > 0 && red.green > 0) {
+    red.green += delta;
+  } else if (delta > 0) {
+    red.green += delta;
+  }
+  if (red.enabled) red.reason = `今日已领 ${red.today} 个红包 · ${red.green} 绿钻`;
+  saveRedDay();
+}
+
+function registry(): Map<string, any> {
+  const system = w.System;
+  if (!system || typeof system.entries !== "function") throw new Error("游戏尚未加载完成");
+  for (const pair of system.entries()) {
+    const exports_ = pair && pair[1];
+    if (!exports_ || (typeof exports_ !== "object" && typeof exports_ !== "function")) continue;
+    let keys: string[] = [];
+    try {
+      keys = Object.getOwnPropertyNames(exports_);
+    } catch (_) {
+      continue;
+    }
+    if (keys.length > 12) continue;
+    for (const key of keys) {
+      let value: any;
+      try {
+        value = exports_[key];
+      } catch (_) {
+        continue;
+      }
+      if (typeof value !== "function") continue;
+      let source = "";
+      try {
+        source = Function.prototype.toString.call(value);
+      } catch (_) {
+        continue;
+      }
+      if (source.indexOf('new Map([["') < 0) continue;
+      if ((source.match(/\],\["/g) || []).length < 100) continue;
+      let map: any = null;
+      try {
+        map = value();
+      } catch (_) {
+        continue;
+      }
+      if (map && typeof map.get === "function" && typeof map.forEach === "function" && map.size > 100) return map;
+    }
+  }
+  throw new Error("找不到游戏服务注册表");
+}
+
+function serviceClass(name: string): any {
+  const system = w.System;
+  if (!system || typeof system.entries !== "function") return null;
+  for (const pair of system.entries()) {
+    const exports_ = pair && pair[1];
+    if (!exports_) continue;
+    let value: any;
+    try {
+      value = exports_[name];
+    } catch (_) {
+      continue;
+    }
+    if (typeof value === "function" && value.prototype) return value;
+  }
+  return null;
+}
+
+function serviceExport(name: string): any {
+  const system = w.System;
+  if (!system || typeof system.entries !== "function") return null;
+  for (const pair of system.entries()) {
+    const exports_ = pair && pair[1];
+    if (!exports_) continue;
+    let value: any;
+    try {
+      value = exports_[name];
+    } catch (_) {
+      continue;
+    }
+    if (value !== undefined && value !== null) return value;
+  }
+  return null;
+}
+
+function singletonOf(cls: any, preferred: string): any {
+  let cursor = cls;
+  let guard = 0;
+  while (cursor && guard < 8) {
+    guard += 1;
+    let names: string[] = [];
+    try {
+      names = Object.getOwnPropertyNames(cursor);
+    } catch (_) {
+      names = [];
+    }
+    for (const name of names) {
+      if (name === "prototype" || name === "length" || name === "name") continue;
+      if (preferred && name !== preferred) continue;
+      let desc: PropertyDescriptor | undefined;
+      try {
+        desc = Object.getOwnPropertyDescriptor(cursor, name);
+      } catch (_) {
+        continue;
+      }
+      if (!desc || typeof desc.get !== "function") continue;
+      let value: any = null;
+      try {
+        value = desc.get.call(cls);
+      } catch (_) {
+        continue;
+      }
+      if (value && typeof value === "object") return value;
+    }
+    try {
+      cursor = Object.getPrototypeOf(cursor);
+    } catch (_) {
+      cursor = null;
+    }
+  }
+  if (preferred) return singletonOf(cls, "");
+  return null;
+}
+
+function methodsOf(owner: any): Map<string, any> {
+  const out = new Map<string, any>();
+  let cursor = owner;
+  let guard = 0;
+  while (cursor && cursor !== Object.prototype && guard < 8) {
+    guard += 1;
+    let names: string[] = [];
+    try {
+      names = Object.getOwnPropertyNames(cursor);
+    } catch (_) {
+      names = [];
+    }
+    for (const name of names) {
+      if (name === "constructor" || out.has(name)) continue;
+      let desc: PropertyDescriptor | undefined;
+      try {
+        desc = Object.getOwnPropertyDescriptor(cursor, name);
+      } catch (_) {
+        continue;
+      }
+      if (desc && typeof desc.value === "function") out.set(name, desc.value);
+      else if (desc && typeof desc.get === "function") {
+        try {
+          const value = owner[name];
+          if (typeof value === "function") out.set(name, value);
+        } catch (_) {
+          /* ignore */
+        }
+      }
+    }
+    try {
+      cursor = Object.getPrototypeOf(cursor);
+    } catch (_) {
+      cursor = null;
+    }
+  }
+  return out;
+}
+
+function busEventId(bus: any, wanted: string): number {
+  if (!bus || !wanted) return 0;
+  const name = String(wanted).toUpperCase();
+  const maps: any[] = [];
+  const addMap = (key: string) => {
+    let map: any = null;
+    try {
+      map = bus[key];
+    } catch (_) {
+      return;
+    }
+    if (!map || typeof map.forEach !== "function") return;
+    if (!(map instanceof Map) && typeof map.get !== "function" && typeof map.has !== "function") return;
+    maps.push(map);
+  };
+  try {
+    for (const key of Object.getOwnPropertyNames(bus)) addMap(key);
+  } catch (_) {
+    /* ignore */
+  }
+  addMap("eventTypes");
+  addMap("events");
+  for (const map of maps) {
+    let found = 0;
+    try {
+      map.forEach((value: any, id: any) => {
+        if (found) return;
+        const label = String(value || "").toUpperCase();
+        if (label === name || label.indexOf(name) >= 0) found = Number(id);
+      });
+    } catch (_) {
+      /* ignore */
+    }
+    if (found) return found;
+  }
+  return 0;
+}
+
+function redEventApi(svc: any, bus: any) {
+  const map = currentMap() || {};
+  const redCfg = map.redPacket || {};
+  const hubCfg = map.hub || {};
+  const out = { sub: String(redCfg.subscribe || ""), unsub: String(redCfg.unsubscribe || ""), add: 0, open: 0, cache: "", limits: [] as string[] };
+  const enums = hubCfg.events ? serviceExport(hubCfg.events) : null;
+  const enumId = (name: string) => {
+    if (!enums) return 0;
+    try {
+      if (enums[name] !== undefined) return Number(enums[name]);
+    } catch (_) {
+      /* ignore */
+    }
+    try {
+      for (const key of Object.keys(enums)) {
+        if (String(enums[key]) === name) return Number(key);
+        if (String(key).toUpperCase() === name.toUpperCase()) return Number(enums[key]);
+      }
+    } catch (_) {
+      /* ignore */
+    }
+    return 0;
+  };
+  out.add = Number(redCfg.eventAdd) || busEventId(bus, RED_EVENT_ADD) || enumId(RED_EVENT_ADD);
+  out.open = Number(redCfg.eventOpen) || busEventId(bus, RED_EVENT_OPEN) || enumId(RED_EVENT_OPEN);
+  let regSrc = "";
+  try {
+    regSrc = String(svc[redCfg.register] || "");
+  } catch (_) {
+    regSrc = "";
+  }
+  if (!out.sub && regSrc) {
+    const m = /\.([A-Za-z0-9_$]+)\(\s*[^,;]{0,120}\.ACTIVITY_RED_PACKET_ADD_PACKET/.exec(regSrc);
+    if (m) out.sub = m[1];
+  }
+  let recvSrc = "";
+  try {
+    recvSrc = String(svc[redCfg.onReceive] || "");
+  } catch (_) {
+    recvSrc = "";
+  }
+  if (recvSrc) {
+    const re = /this\.([A-Za-z0-9_$]{4})\s*!=\s*[A-Za-z0-9_$]+\.[A-Za-z0-9_$]+\.[A-Za-z0-9_$]+\)\s*return/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(recvSrc)) && out.limits.length < 3) out.limits.push(m[1]);
+    if (!out.cache) {
+      const cm = /this\.([A-Za-z0-9_$]+)\[/.exec(recvSrc);
+      if (cm) out.cache = cm[1];
+    }
+  }
+  const methods = methodsOf(bus);
+  if (!out.sub) {
+    for (const [name, fn] of methods) {
+      const source = String(fn);
+      if (/\.on\s*\(/.test(source) && /event type/.test(source)) {
+        out.sub = name;
+        break;
+      }
+    }
+  }
+  if (!out.unsub) {
+    for (const [name, fn] of methods) {
+      if (/\.off\s*\(/.test(String(fn))) {
+        out.unsub = name;
+        break;
+      }
+    }
+  }
+  if (!out.cache) {
+    const chatCfg = map.chat || {};
+    try {
+      for (const key of Object.getOwnPropertyNames(svc)) {
+        const value = svc[key];
+        if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+        const sample = Object.values(value)[0] as any;
+        if (sample && chatCfg.detail && chatCfg.info && sample[chatCfg.detail] && sample[chatCfg.detail][chatCfg.info]) {
+          out.cache = key;
+          break;
+        }
+      }
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  return out;
+}
+
+function redCtx(): RedCtx {
+  const build = detectBuild();
+  const system = w.System;
+  if (red.ctx && red.ctx.build === build && red.ctx.system === system) return red.ctx;
+  const map = currentMap();
+  if (!map) throw new Error("当前游戏版本还没有字段映射");
+  const reg = registry();
+  const redCfg = map.redPacket || {};
+  const chatCfg = map.chat || {};
+  const redPacket = reg.get(redCfg.service);
+  if (!redPacket || typeof redPacket[redCfg.status] !== "function" || typeof redPacket[redCfg.claim] !== "function") {
+    throw new Error(`映射里的红包服务（${redCfg.service}）在游戏里对不上，需要更新映射`);
+  }
+  let chat = reg.get(chatCfg.service) || null;
+  if (chat && !(chat[chatCfg.messages] && typeof chat[chatCfg.messages].forEach === "function")) chat = null;
+  let hub: any = null;
+  const hubCfg = map.hub || {};
+  if (hubCfg.service) {
+    const cls = serviceClass(hubCfg.service);
+    if (cls) hub = singletonOf(cls, hubCfg.singleton || "");
+  }
+  const api = redEventApi(redPacket, hub);
+  red.ctx = {
+    map,
+    reg,
+    redPacket,
+    chat,
+    hub,
+    redCfg,
+    chatCfg,
+    statusCodes: map.statusCodes || {},
+    build,
+    system,
+    cacheKey: api.cache || "",
+    limitFields: api.limits,
+  };
+  installRedHooks();
+  return red.ctx;
+}
+
+function packetId(info: any): string {
+  const key = (red.ctx && red.ctx.redCfg.fields && red.ctx.redCfg.fields.id) || "";
+  if (!key) return "";
+  const value = info && info[key];
+  return value === undefined || value === null ? "" : String(value);
+}
+
+function redChannelKind(raw: any): string {
+  const rawText = String(raw === undefined || raw === null ? "" : raw).trim();
+  if (!rawText || rawText.length > 48) return "";
+  const text = rawText.toLowerCase();
+  if (text === "cross" || text.indexOf("cross_") === 0 || text.indexOf("cross_v") === 0 || text.indexOf("kuafu") === 0 || text === "跨服") return "cross";
+  if (text === "guild" || text.indexOf("guild_") === 0 || text.indexOf("gonghui") === 0 || text.indexOf("union_") === 0 || text === "公会") return "guild";
+  if (text === "world" || text.indexOf("world_") === 0 || text.indexOf("shijie") === 0 || text === "世界") return "world";
+  return "";
+}
+
+function redKindFromObject(obj: any): string {
+  if (!obj || typeof obj !== "object") return "";
+  try {
+    const keys = Object.keys(obj);
+    for (let i = 0; i < keys.length && i < 40; i += 1) {
+      const value = obj[keys[i]];
+      if (typeof value === "string") {
+        const kind = redChannelKind(value);
+        if (kind) return kind;
+      }
+    }
+  } catch (_) {
+    /* ignore */
+  }
+  return "";
+}
+
+function packetChannelKind(info: any): string {
+  try {
+    const fields = (red.ctx && red.ctx.redCfg && red.ctx.redCfg.fields) || {};
+    let kind = "";
+    if (fields.channel && info) {
+      const raw = info[fields.channel];
+      if (typeof raw === "string") kind = redChannelKind(raw);
+    }
+    if (info) {
+      const id = packetId(info);
+      if (!kind && id) kind = redChannelKind(red.chanOf[id]);
+      if (!kind && id) {
+        const low = String(id).toLowerCase();
+        if (low.indexOf("guild") >= 0) kind = "guild";
+        else if (low.indexOf("group") >= 0 || low.indexOf("cross") >= 0) kind = "cross";
+        else if (low.indexOf("world") >= 0) kind = "world";
+      }
+    }
+    return kind;
+  } catch (_) {
+    return "";
+  }
+}
+
+function redChannelAllowed(info: any): boolean {
+  const kind = packetChannelKind(info);
+  const sel = red.channels || { world: true, cross: true, guild: true };
+  if (kind) return sel[kind as keyof typeof sel] !== false;
+  return sel.world !== false && sel.cross !== false && sel.guild !== false;
+}
+
+function redExtractFromEvent(args: any[]): any | null {
+  const cfgm = red.ctx && red.ctx.redCfg;
+  if (!cfgm) return null;
+  const fields = cfgm.fields || {};
+  if (!fields.id) return null;
+  const looksLikePacket = (obj: any) => {
+    if (!obj || typeof obj !== "object") return false;
+    if (obj[fields.id] === undefined) return false;
+    return obj[fields.channel] !== undefined || obj[fields.type] !== undefined
+      || obj[fields.total] !== undefined || obj[fields.expire] !== undefined;
+  };
+  const find = (obj: any, depth: number): any => {
+    if (!obj || typeof obj !== "object" || depth > 3) return null;
+    if (looksLikePacket(obj)) return obj;
+    let keys: string[] = [];
+    try {
+      keys = Object.keys(obj);
+    } catch (_) {
+      return null;
+    }
+    for (const key of keys) {
+      const value = obj[key];
+      if (value && typeof value === "object") {
+        const hit = find(value, depth + 1);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+  for (const arg of args) {
+    if (!arg || typeof arg !== "object") continue;
+    const hit = find(arg, 0);
+    if (hit) return hit;
+  }
+  if (args.length >= 2) {
+    const first = args[0];
+    if ((typeof first === "string" || typeof first === "number") && String(first)) {
+      const info: any = {};
+      info[fields.id] = first;
+      if (args[1] !== undefined) info[fields.channel] = args[1];
+      if (args[2] !== undefined) info[fields.type] = args[2];
+      if (args[3] !== undefined) info[fields.total] = args[3];
+      if (args[4] !== undefined) info[fields.expire] = args[4];
+      return info;
+    }
+  }
+  return null;
+}
+
+function redValidPacket(packet: any): any | null {
+  if (!packet || typeof packet !== "object") return null;
+  const fields = (red.ctx && red.ctx.redCfg && red.ctx.redCfg.fields) || {};
+  if (!fields.id) return null;
+  const id = packet[fields.id];
+  if (id === undefined || id === null || id === "") return null;
+  if (fields.type && packet[fields.type] !== undefined && Number(packet[fields.type]) !== 1) return null;
+  return packet;
+}
+
+function redPacketFromNotification(notification: any): any | null {
+  if (!notification || typeof notification !== "object" || !red.ctx) return null;
+  const chatCfg = red.ctx.chatCfg || {};
+  const redCfg = red.ctx.redCfg || {};
+  try {
+    const detail = notification[chatCfg.detail];
+    const packet = detail && detail[chatCfg.info];
+    const valid = redValidPacket(packet);
+    if (valid) return valid;
+  } catch (_) {
+    /* continue */
+  }
+  try {
+    const detailKey = redCfg.hb_xiaoxi || redCfg.detail;
+    const infoKey = redCfg.hb_xiangqing || redCfg.info;
+    if (detailKey && infoKey) {
+      const packet = notification[detailKey] && notification[detailKey][infoKey];
+      const valid = redValidPacket(packet);
+      if (valid) return valid;
+    }
+  } catch (_) {
+    /* ignore */
+  }
+  return redValidPacket(redExtractFromEvent([notification]));
+}
+
+function claimResponseCode(value: any): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && /^\d+$/.test(value)) return Number(value);
+  if (value && typeof value === "object") {
+    const respCfg = (red.ctx && red.ctx.redCfg && red.ctx.redCfg.response) || {};
+    try {
+      const wrap = respCfg.wrapper ? value[respCfg.wrapper] : null;
+      let code = wrap && respCfg.code ? Number(wrap[respCfg.code]) : NaN;
+      if (!Number.isFinite(code) && value.code !== undefined) code = Number(value.code);
+      if (Number.isFinite(code)) return code;
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  return null;
+}
+
+function claimVerdict(value: any): boolean | null {
+  if (value === true) return true;
+  if (value === false || value === null || value === undefined) return null;
+  if (typeof value === "number") return value === 1 ? true : value === 0 ? null : false;
+  if (typeof value === "string") {
+    if (!/^\d+$/.test(value)) return null;
+    return Number(value) === 1 ? true : Number(value) === 0 ? null : false;
+  }
+  if (typeof value === "object") {
+    const respCfg = (red.ctx && red.ctx.redCfg && red.ctx.redCfg.response) || {};
+    const wrap = respCfg.wrapper ? value[respCfg.wrapper] : null;
+    let code = wrap && respCfg.code ? Number(wrap[respCfg.code]) : NaN;
+    if (!Number.isFinite(code) && value.code !== undefined) code = Number(value.code);
+    if (Number.isFinite(code)) return code === 0;
+  }
+  return null;
+}
+
+function noteRedTooFast() {
+  red.tooFastUntil = now() + CLAIM_TOOFAST_BACKOFF_MS;
+}
+
+function redAtDailyLimit(): boolean {
+  if (!red.ctx || !red.ctx.limitFields || !red.ctx.limitFields.length) return false;
+  for (const key of red.ctx.limitFields) {
+    try {
+      const value = Number(red.ctx.redPacket[key]);
+      if (value === 2 || value === 3) return true;
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  return false;
+}
+
+function claim(info: any) {
+  const ctx = red.ctx;
+  if (!ctx) return;
+  const id = packetId(info);
+  if (!id || red.claims[id]) return;
+  red.infos[id] = info;
+  red.pending += 1;
+  let settled = false;
+  const success = () => {
+    red.seen[id] = 1;
+    red.lastCode = 0;
+    rollRedDay();
+    red.today += 1;
+    saveRedDay();
+    red.greenUntil = now() + 2500;
+    setTimeout(() => {
+      syncGreen();
+    }, 50);
+    setTimeout(() => {
+      if (red.enabled) scanRedCache();
+    }, 150);
+    setTimeout(() => {
+      try {
+        syncGreen();
+      } catch (_) {
+        /* ignore */
+      }
+    }, 400);
+    red.reason = `今日已领 ${red.today} 个红包 · ${red.green} 绿钻`;
+    pushState();
+  };
+  const finish = (ok: boolean, code?: number | null) => {
+    if (settled) return;
+    settled = true;
+    if (red.claims[id] === finish) delete red.claims[id];
+    red.pending = Math.max(0, red.pending - 1);
+    if (ok) success();
+    else {
+      red.seen[id] = -1;
+      red.lastCode = Number(code) || 0;
+    }
+    schedulePump(0);
+  };
+  red.claims[id] = finish;
+  try {
+    const fields = ctx.redCfg.fields || {};
+    const done = ctx.redPacket[ctx.redCfg.claim](id, info[fields.channel], info[fields.type], () => {});
+    const settle = (value: any) => {
+      if (settled) return;
+      const verdict = claimVerdict(value);
+      if (verdict === true) finish(true);
+      else if (verdict === false) {
+        const code = claimResponseCode(value);
+        if (Number(code) === 303005) {
+          red.lastCode = 303005;
+          noteRedTooFast();
+        }
+        finish(false, code);
+      }
+    };
+    if (done && typeof done.then === "function") done.then(settle, () => finish(false));
+    else settle(done);
+    setTimeout(() => finish(false), CLAIM_TIMEOUT_MS);
+  } catch (_) {
+    finish(false);
+  }
+}
+
+function freshClaimInfo(id: string): any | null {
+  try {
+    const ctx = red.ctx;
+    if (!ctx || !ctx.redCfg.claimable) return null;
+    const newest = ctx.redPacket[ctx.redCfg.claimable];
+    if (newest && typeof newest === "object" && packetId(newest) === id) return newest;
+  } catch (_) {
+    /* ignore */
+  }
+  return null;
+}
+
+function requestClaim(info: any, fromEvent: boolean, urgent = false) {
+  if (!red.enabled || !redChannelAllowed(info) || redAtDailyLimit()) return false;
+  const id = packetId(info);
+  if (!id) return false;
+  if (red.seen[id] !== undefined || red.claims[id]) return false;
+  if (red.queue.some((item) => item.id === id)) return false;
+  if (red.queue.length >= CLAIM_QUEUE_MAX) return false;
+  const item = { info, id, fromEvent, urgent };
+  if (urgent) red.queue.unshift(item);
+  else red.queue.push(item);
+  schedulePump(0);
+  return true;
+}
+
+function schedulePump(ms: number) {
+  if (red.pumpTimer) return;
+  red.pumpTimer = window.setTimeout(() => {
+    red.pumpTimer = 0;
+    try {
+      pumpClaims();
+    } catch (_) {
+      /* ignore */
+    }
+  }, Math.max(0, Number(ms) || 0));
+}
+
+function pumpClaims() {
+  if (!red.enabled) return;
+  if (!red.queue.length) return;
+  const nowMs = now();
+  if (red.pending >= 1) {
+    schedulePump(20);
+    return;
+  }
+  const waitUntil = Math.max(red.nextClaimAt || 0, red.tooFastUntil || 0);
+  if (nowMs < waitUntil) {
+    schedulePump(Math.max(5, waitUntil - nowMs));
+    return;
+  }
+  const gapRange = GAP_MODES[red.gapMode] || GAP_MODES["100-200"];
+  const gap = gapRange[0] + Math.floor(Math.random() * (gapRange[1] - gapRange[0] + 1));
+  while (red.queue.length && red.pending < 1) {
+    const item = red.queue.shift();
+    if (!item || !item.info) continue;
+    const id = item.id || packetId(item.info);
+    if (!id || red.claims[id] || !redChannelAllowed(item.info)) continue;
+    if (red.seen[id] !== undefined) continue;
+    if (!item.urgent) {
+      try {
+        const fresh = freshClaimInfo(id);
+        if (fresh) item.info = fresh;
+      } catch (_) {
+        /* ignore */
+      }
+      let status = -1;
+      try {
+        status = Number(red.ctx!.redPacket[red.ctx!.redCfg.status](item.info));
+      } catch (_) {
+        continue;
+      }
+      const claimable = Number(red.ctx!.statusCodes.claimable ?? 1);
+      if (status !== claimable) {
+        if (status === 2 || status === 3 || status === 4) red.seen[id] = status;
+        continue;
+      }
+    }
+    red.seen[id] = 9;
+    red.nextClaimAt = nowMs + gap;
+    claim(item.info);
+    break;
+  }
+  if (red.queue.length) {
+    const nextAt = Math.max(red.nextClaimAt || 0, red.tooFastUntil || 0);
+    schedulePump(Math.max(5, nextAt - now()));
+  }
+}
+
+function pruneRedSeen(list: any[]) {
+  const keys = Object.keys(red.seen);
+  if (keys.length <= RED_SEEN_MAX) return;
+  const live: Record<string, boolean> = Object.create(null);
+  for (const info of list || []) {
+    const id = packetId(info);
+    if (id) live[id] = true;
+  }
+  for (const id of keys) {
+    if (!live[id]) delete red.seen[id];
+  }
+  const left = Object.keys(red.seen);
+  if (left.length > RED_SEEN_MAX) {
+    for (let i = 0; i < left.length - RED_SEEN_MAX; i += 1) delete red.seen[left[i]];
+  }
+}
+
+function packetSources(force: boolean): any[] {
+  const ctx = red.ctx;
+  if (!ctx) return [];
+  const out: any[] = [];
+  if (ctx.redCfg.claimable) {
+    try {
+      const newest = ctx.redPacket[ctx.redCfg.claimable];
+      if (newest && typeof newest === "object") out.push(newest);
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  if (ctx.chat) {
+    const groups = ctx.chat[ctx.chatCfg.messages];
+    const signatures = red.chatSig;
+    const packetsCache = red.chatPackets;
+    try {
+      let index = 0;
+      groups.forEach((list: any, groupKey: any) => {
+        const slot = index;
+        index += 1;
+        if (!Array.isArray(list)) {
+          signatures[slot] = null;
+          packetsCache[slot] = [];
+          return;
+        }
+        const last = list.length ? list[list.length - 1] : null;
+        const previous = signatures[slot];
+        if (!force && previous && previous.list === list && previous.len === list.length && previous.last === last) {
+          const cached = packetsCache[slot];
+          if (cached && cached.length) for (const packet of cached) out.push(packet);
+          return;
+        }
+        signatures[slot] = { list, len: list.length, last };
+        const packets: any[] = [];
+        let groupKind = "";
+        for (let g = list.length - 1; g >= 0 && !groupKind; g -= 1) groupKind = redKindFromObject(list[g]);
+        if (!groupKind) {
+          const groupNum = Number(groupKey);
+          if (groupNum === 0) groupKind = "world";
+          else if (groupNum === 1) groupKind = "cross";
+          else if (groupNum === 2) groupKind = "guild";
+        }
+        const start = Math.max(0, list.length - RED_SCAN_MSG);
+        for (let i = list.length - 1; i >= start; i -= 1) {
+          const message = list[i];
+          const detail = message && message[ctx.chatCfg.detail];
+          const info = detail && detail[ctx.chatCfg.info];
+          if (info && typeof info === "object") {
+            const pid = packetId(info);
+            if (pid) red.chanOf[pid] = redKindFromObject(message) || groupKind || "";
+            packets.push(info);
+          }
+        }
+        packetsCache[slot] = packets;
+        for (const packet of packets) out.push(packet);
+      });
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  return out;
+}
+
+function scanRedCache(): number {
+  const ctx = red.ctx;
+  if (!ctx || !red.enabled || !ctx.cacheKey) return 0;
+  let cache: any = null;
+  try {
+    cache = ctx.redPacket[ctx.cacheKey];
+  } catch (_) {
+    return 0;
+  }
+  if (!cache || typeof cache !== "object" || Array.isArray(cache)) return 0;
+  let list: any[] = [];
+  try {
+    list = Object.values(cache);
+  } catch (_) {
+    return 0;
+  }
+  let queued = 0;
+  for (const notification of list) {
+    const packet = redPacketFromNotification(notification);
+    if (packet && claimPacketNow(packet)) queued += 1;
+  }
+  return queued;
+}
+
+function claimPacketNow(info: any): boolean {
+  if (!red.enabled || !red.ctx) return false;
+  const packet = redValidPacket(info);
+  if (!packet || !redChannelAllowed(packet) || redAtDailyLimit()) return false;
+  const id = packetId(packet);
+  if (!id || red.seen[id] !== undefined || red.claims[id]) return false;
+  let status = -1;
+  try {
+    status = Number(red.ctx.redPacket[red.ctx.redCfg.status](packet));
+  } catch (_) {
+    return false;
+  }
+  const claimable = Number(red.ctx.statusCodes.claimable ?? 1);
+  if (status !== claimable) {
+    if (status === 2 || status === 3 || status === 4) red.seen[id] = status;
+    return false;
+  }
+  return requestClaim(packet, true);
+}
+
+function tickRed(force: boolean) {
+  rollRedDay();
+  if (!red.enabled) return;
+  let ctx: RedCtx;
+  try {
+    ctx = redCtx();
+  } catch (cause) {
+    red.reason = "红包未就绪：" + msgOf(cause);
+    return;
+  }
+  if (red.greenUntil && now() < red.greenUntil) syncGreen();
+  if (redAtDailyLimit()) {
+    red.reason = "今日红包已达上限，等待次日恢复";
+    return;
+  }
+  if (force) {
+    try {
+      scanRedCache();
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  let list: any[] = [];
+  try {
+    list = packetSources(force);
+  } catch (_) {
+    return;
+  }
+  if (!list.length) return;
+  pruneRedSeen(list);
+  const claimable = Number(ctx.statusCodes.claimable ?? 1);
+  const fields = ctx.redCfg.fields || {};
+  const nowMs = now();
+  const candidates: Array<{ info: any; id: string; ts: number; seq: number }> = [];
+  for (const info of list) {
+    const id = packetId(info);
+    if (!id) continue;
+    if (fields.type && info[fields.type] !== undefined && Number(info[fields.type]) !== 1) continue;
+    if (!redChannelAllowed(info)) continue;
+    if (red.seen[id] !== undefined) continue;
+    let status = -1;
+    try {
+      status = Number(ctx.redPacket[ctx.redCfg.status](info));
+    } catch (_) {
+      continue;
+    }
+    if (status !== claimable) {
+      if (status === 2 || status === 3 || status === 4) red.seen[id] = status;
+      continue;
+    }
+    const timeKey = fields.time;
+    const ts = timeKey ? Number(info[timeKey]) || 0 : 0;
+    candidates.push({ info, id, ts, seq: candidates.length });
+  }
+  candidates.sort((a, b) => (b.ts - a.ts) || (a.seq - b.seq));
+  for (const item of candidates) requestClaim(item.info, false);
+  void nowMs;
+}
+
+function stopRedEvents() {
+  if (red.ctx && red.ctx.hub && red.handlers) {
+    const api = redEventApi(red.ctx.redPacket, red.ctx.hub);
+    if (api.unsub && typeof red.ctx.hub[api.unsub] === "function") {
+      for (const item of red.handlers) {
+        try {
+          red.ctx.hub[api.unsub](item.event, item.handler, red.owner);
+        } catch (_) {
+          /* ignore */
+        }
+      }
+    }
+  }
+  red.handlers = null;
+  red.event = false;
+  red.subscribed = false;
+  if (red.receiveHooked && red.ctx && red.ctx.redPacket && red.ctx.redCfg) {
+    try {
+      const recv = red.ctx.redCfg.onReceive;
+      if (recv && red.ctx.redPacket.__blOrigRecv) {
+        red.ctx.redPacket[recv] = red.ctx.redPacket.__blOrigRecv;
+        red.ctx.redPacket.__blOrigRecv = null;
+      }
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  red.receiveHooked = false;
+  red.claims = Object.create(null);
+  red.pending = 0;
+  if (red.pumpTimer) {
+    clearTimeout(red.pumpTimer);
+    red.pumpTimer = 0;
+  }
+  red.queue.length = 0;
+}
+
+function ensureRedSendHook() {
+  const ctx = red.ctx;
+  if (!ctx || !ctx.redPacket || !ctx.redCfg) return;
+  const svc = ctx.redPacket;
+  const send = ctx.redCfg.send;
+  if (!send || typeof svc[send] !== "function" || svc.__blOrigSend) return;
+  const origSend = svc[send];
+  svc.__blOrigSend = origSend;
+  svc[send] = function (request: any) {
+    const promise = origSend.apply(this, arguments);
+    try {
+      const fields = ctx.redCfg.fields || {};
+      const respCfg = ctx.redCfg.response || {};
+      if (promise && typeof promise.then === "function" && request
+        && request[fields.id] !== undefined && request[fields.type] !== undefined) {
+        const claimId = String(request[fields.id]);
+        promise.then((resp: any) => {
+          const wrap = resp && respCfg.wrapper ? resp[respCfg.wrapper] : null;
+          const code = wrap && respCfg.code ? Number(wrap[respCfg.code]) : null;
+          const finish = red.claims[claimId];
+          if (code !== null && code !== 0) {
+            red.lastCode = code;
+            if (Number(code) === 303005) {
+              noteRedTooFast();
+              if (finish) finish(false, code);
+            } else if (finish) finish(false, code);
+          } else if (finish) finish(true);
+        }, () => {
+          if (red.claims[claimId]) red.claims[claimId](false);
+        });
+      }
+    } catch (_) {
+      /* ignore */
+    }
+    return promise;
+  };
+}
+
+function installRedHooks() {
+  try {
+    const ctx = red.ctx;
+    if (!ctx || !ctx.redPacket || !ctx.redCfg) return;
+    const svc = ctx.redPacket;
+    const bus = ctx.hub;
+    const api = redEventApi(svc, bus);
+    ensureRedSendHook();
+    let subscribed = red.subscribed;
+    if (!subscribed && bus && api.sub && typeof bus[api.sub] === "function" && (api.add || api.open)) {
+      const handlers: Array<{ event: number; handler: any }> = [];
+      const onNew = (notification: any) => {
+        red.eventCount += 1;
+        if (!red.enabled) return;
+        try {
+          const packet = redPacketFromNotification(notification);
+          if (!packet) {
+            setTimeout(() => {
+              try {
+                tickRed(true);
+              } catch (_) {
+                /* ignore */
+              }
+            }, 30);
+            return;
+          }
+          try {
+            const nid = packetId(packet);
+            const nkind = redKindFromObject(notification);
+            if (nid && nkind) red.chanOf[nid] = nkind;
+          } catch (_) {
+            /* ignore */
+          }
+          const sentAt = Number(notification && notification.ETHD) || 0;
+          const fresh = sentAt > 0 && Math.abs(Date.now() - sentAt) <= 4000;
+          if (fresh && requestClaim(packet, true, true)) return;
+          if (claimPacketNow(packet)) return;
+          setTimeout(() => {
+            try {
+              tickRed(true);
+            } catch (_) {
+              /* ignore */
+            }
+          }, 30);
+        } catch (_) {
+          /* ignore */
+        }
+      };
+      const onOpen = () => {
+        red.eventCount += 1;
+        if (!red.enabled) return;
+        if (now() < red.nextCacheAt) return;
+        red.nextCacheAt = now() + 500;
+        setTimeout(() => {
+          try {
+            scanRedCache();
+          } catch (_) {
+            /* ignore */
+          }
+        }, 0);
+      };
+      if (api.add) {
+        try {
+          bus[api.sub](api.add, onNew, red.owner);
+          handlers.push({ event: api.add, handler: onNew });
+          subscribed = true;
+        } catch (_) {
+          /* fallback */
+        }
+      }
+      if (subscribed && api.open && api.open !== api.add) {
+        try {
+          bus[api.sub](api.open, onOpen, red.owner);
+          handlers.push({ event: api.open, handler: onOpen });
+        } catch (_) {
+          /* ignore */
+        }
+      }
+      red.handlers = handlers;
+      red.event = subscribed;
+      red.subscribed = subscribed;
+    }
+    if (!subscribed) {
+      const recv = ctx.redCfg.onReceive;
+      if (recv && typeof svc[recv] === "function" && !svc.__blOrigRecv) {
+        const orig = svc[recv];
+        svc.__blOrigRecv = orig;
+        svc[recv] = function () {
+          const args = Array.prototype.slice.call(arguments);
+          const result = orig.apply(this, arguments);
+          try {
+            const direct = redExtractFromEvent(args);
+            if (direct && claimPacketNow(direct)) return result;
+            setTimeout(() => {
+              try {
+                tickRed(true);
+              } catch (_) {
+                /* ignore */
+              }
+            }, 0);
+          } catch (_) {
+            /* ignore */
+          }
+          return result;
+        };
+        red.receiveHooked = true;
+      }
+    }
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+function resetRedTimer() {
+  if (red.timer) {
+    clearInterval(red.timer);
+    red.timer = 0;
+  }
+  if (!red.enabled) return;
+  // 事件为主，轮询负责兜底（只扫有变化的聊天分组）
+  red.timer = window.setInterval(() => {
+    if (!red.enabled) return;
+    try {
+      tickRed(false);
+      pushState();
+    } catch (cause) {
+      red.reason = "红包异常：" + msgOf(cause);
+    }
+  }, 80);
+}
+
+function enableRed() {
+  red.reason = "正在启动…";
+  try {
+    redCtx();
+    installRedHooks();
+    loadRedDay();
+    red.seen = Object.create(null);
+    red.greenSeen = greenBalance() ?? 0;
+    setTimeout(() => {
+      if (!red.enabled) return;
+      try {
+        scanRedCache();
+      } catch (_) {
+        /* ignore */
+      }
+      try {
+        tickRed(true);
+      } catch (_) {
+        /* ignore */
+      }
+    }, 0);
+    resetRedTimer();
+    red.reason = `今日已领 ${red.today} 个红包 · ${red.green} 绿钻`;
+  } catch (cause) {
+    red.enabled = false;
+    red.reason = "未开启：" + msgOf(cause);
+    resetRedTimer();
+  }
+}
+
+function disableRed() {
+  red.enabled = false;
+  stopRedEvents();
+  resetRedTimer();
+  red.reason = "已关闭";
+}
+
+/* ============================== 状态与配置 ============================== */
+
+function snapshot(): FeaturesPayload {
+  return {
+    map: {
+      mob: { enabled: mapState.mob.enabled, seconds: mapState.mob.seconds, reason: mapState.mob.reason },
+      boss: { enabled: mapState.boss.enabled, seconds: mapState.boss.seconds, reason: mapState.boss.reason },
+      entering: mapState.entering,
+      kills: { ...mapState.kills },
+    },
+    chest: { enabled: chest.enabled, count: chest.count, busy: chest.busy, reason: chest.reason },
+    red: {
+      enabled: red.enabled,
+      gapMode: red.gapMode,
+      channels: { ...red.channels },
+      today: red.today,
+      green: red.green,
+      pending: red.pending,
+      event: red.event,
+      reason: red.reason,
+      role: red.role,
+    },
+  };
+}
+
+let lastSig = "";
+let lastPushAt = 0;
+
+function pushState(force = false): void {
+  const payload = snapshot();
+  const sig = JSON.stringify(payload);
+  const t = now();
+  if (!force && sig === lastSig && t - lastPushAt < 700) return;
+  lastSig = sig;
+  lastPushAt = t;
+  reportFeatures(payload);
+}
+
+function configure(raw: any): { ok: boolean; message: string } {
+  if (!raw || typeof raw !== "object") return { ok: false, message: "配置无效" };
+
+  // 地图刷新
+  const mobEnabled = Boolean(raw.mobEnabled);
+  const bossEnabled = Boolean(raw.bossEnabled);
+  let mobSeconds = Number(raw.mobSeconds);
+  if (!Number.isFinite(mobSeconds)) mobSeconds = mapState.mob.seconds || 1;
+  mobSeconds = clampNum(mobSeconds, 1, 600);
+  let bossSeconds = Number(raw.bossSeconds);
+  if (!Number.isFinite(bossSeconds)) bossSeconds = mapState.boss.seconds || 3;
+  bossSeconds = clampNum(bossSeconds, 1, 600);
+  const mapChanged =
+    mobEnabled !== mapState.mob.enabled || bossEnabled !== mapState.boss.enabled
+    || mobSeconds !== mapState.mob.seconds || bossSeconds !== mapState.boss.seconds;
+  if (mapChanged) {
+    if (!mobEnabled && !bossEnabled) {
+      stopMap();
+    } else {
+      const wasRunning = mapState.mob.enabled || mapState.boss.enabled;
+      mapState.mob.enabled = mobEnabled;
+      mapState.boss.enabled = bossEnabled;
+      mapState.mob.seconds = mobSeconds;
+      mapState.boss.seconds = bossSeconds;
+      if (mobEnabled) mapState.mob.reason = `监控中：小怪死亡后 ${mobSeconds} 秒重进地图`;
+      else mapState.mob.reason = "已关闭";
+      if (bossEnabled) mapState.boss.reason = `监控中：BOSS 死亡后 ${bossSeconds} 秒重进地图`;
+      else mapState.boss.reason = "已关闭";
+      if (!wasRunning) {
+        mapState.deathSince = Object.create(null);
+        mapState.handled = Object.create(null);
+        mapState.mobAt = 0;
+        mapState.bossAt = 0;
+        mapState.enterBlocked = false;
+      }
+      resetMapTimer();
+    }
+  }
+
+  // 自动开宝箱
+  const chestEnabled = Boolean(raw.chestEnabled);
+  if (chestEnabled !== chest.enabled) {
+    chest.enabled = chestEnabled;
+    if (chestEnabled) {
+      chest.reason = "监控中：自动开宝箱";
+      try {
+        chestService();
+      } catch (cause) {
+        chest.enabled = false;
+        chest.reason = "未开启：" + msgOf(cause);
+      }
+    } else {
+      chest.reason = "已关闭";
+    }
+    resetChestTimer();
+  }
+
+  // 快速抢红包
+  const redEnabled = Boolean(raw.redEnabled);
+  if (raw.redGap && GAP_MODES[raw.redGap]) red.gapMode = raw.redGap;
+  if (raw.redChannels && typeof raw.redChannels === "object") {
+    red.channels = {
+      world: raw.redChannels.world !== false,
+      cross: raw.redChannels.cross !== false,
+      guild: raw.redChannels.guild !== false,
+    };
+  }
+  if (redEnabled !== red.enabled) {
+    red.enabled = redEnabled;
+    if (redEnabled) enableRed();
+    else disableRed();
+  } else if (redEnabled) {
+    // 间隔/频道更新后立即生效，无需重开
+    resetRedTimer();
+  }
+
+  pushState(true);
+  return { ok: true, message: "配置已应用" };
+}
+
+function clampNum(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, Math.round(value * 10) / 10));
+}
+
+function dispose(): void {
+  stopMap();
+  chest.enabled = false;
+  resetChestTimer();
+  disableRed();
+}
+
+function bootstrap(): void {
+  if (w.__bailianFeatures) {
+    try {
+      w.__bailianFeatures.dispose();
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  w.__bailianFeatures = {
+    configure,
+    snapshot,
+    dispose,
+  };
+  try {
+    const invoke = w.__TAURI__?.core?.invoke || w.__TAURI_INTERNALS__?.invoke;
+    if (typeof invoke === "function") {
+      Promise.resolve(invoke("get_features_config")).then(
+        (remote: any) => {
+          if (remote && typeof remote === "object") {
+            Object.assign(cfg, remote);
+            configure(remote);
+          } else pushState(true);
+        },
+        () => pushState(true),
+      );
+    } else {
+      pushState(true);
+    }
+  } catch (_) {
+    pushState(true);
+  }
+  window.setInterval(() => {
+    try {
+      pushState();
+    } catch (_) {
+      /* ignore */
+    }
+  }, 1500);
+  window.addEventListener("pagehide", () => {
+    dispose();
+  });
+}
+
+bootstrap();
+
+export {};

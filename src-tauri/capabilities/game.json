@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/remote-schema.json",
+  "identifier": "game-remote",
+  "description": "允许注入到游戏页的登录桥上报登录状态",
+  "windows": ["game"],
+  "remote": {
+    "urls": ["https://mprogram.boomegg.cn", "https://*.boomegg.cn"]
+  },
+  "permissions": ["core:default"]
+}
