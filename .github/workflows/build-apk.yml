@@ -7,6 +7,10 @@ on:
     paths:
       - "src/**"
       - "runtime/**"
+      - "index.html"
+      - "vite.config.ts"
+      - "package.json"
+      - "package-lock.json"
       - "src-tauri/scripts/runtime.js"
       - "src-tauri/mapping.json"
       - "android_app/**"
@@ -47,7 +51,14 @@ jobs:
         run: npm run build
 
       - name: Prepare Android assets
-        run: node tools/gen_android_assets.mjs
+        run: |
+          node tools/gen_android_assets.mjs
+          test -f android_app/app/src/main/assets/web/index.html
+          test -f android_app/app/src/main/assets/runtime.js
+          test -f android_app/app/src/main/assets/mapping.json
+          ! grep -qi 'type="module"' android_app/app/src/main/assets/web/index.html
+          ! grep -qi 'crossorigin' android_app/app/src/main/assets/web/index.html
+          find android_app/app/src/main/assets -type f | sort
 
       - name: Install Android SDK packages
         run: |

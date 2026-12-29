@@ -4,10 +4,68 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>百炼助手 · 登录</title>
+    <script>
+      /* 启动错误覆盖层：安卓手机没有电脑调试时，直接把错误显示在屏幕上方便截图反馈 */
+      (function () {
+        function show(title, detail) {
+          try {
+            var el = document.getElementById("bailian-boot-error");
+            if (!el) {
+              el = document.createElement("pre");
+              el.id = "bailian-boot-error";
+              el.style.cssText =
+                "position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483647;margin:0;padding:16px;" +
+                "background:#7f1d1d;color:#fff;font:13px/1.5 monospace;white-space:pre-wrap;" +
+                "word-break:break-all;overflow:auto;-webkit-user-select:text;user-select:text;";
+              (document.body || document.documentElement).appendChild(el);
+            }
+            el.textContent =
+              "启动出错（请截图发给开发者）\n\n" +
+              title +
+              "\n\n" +
+              (detail || "") +
+              "\n\nURL: " +
+              location.href +
+              "\nUA: " +
+              navigator.userAgent;
+          } catch (e) {
+            /* ignore */
+          }
+        }
+        window.__bailianShowError = show;
+        window.addEventListener(
+          "error",
+          function (ev) {
+            var t = ev && ev.target;
+            if (t && t !== window && t.tagName && (t.tagName === "SCRIPT" || t.tagName === "LINK")) {
+              show("资源加载失败: " + (t.src || t.href || ""), "");
+              return;
+            }
+            show(
+              "脚本错误: " + ((ev && ev.message) || "未知错误"),
+              (ev && ev.error && ev.error.stack) ||
+                ((ev && ev.filename) || "") + ":" + ((ev && ev.lineno) || 0)
+            );
+          },
+          true
+        );
+        window.addEventListener("unhandledrejection", function (ev) {
+          var r = ev && ev.reason;
+          show("未处理的 Promise 错误", (r && (r.stack || r.message)) || String(r));
+        });
+        setTimeout(function () {
+          if (document.documentElement.getAttribute("data-bailian-ready") === "1") return;
+          if (document.getElementById("bailian-boot-error")) return;
+          show("界面启动超时：脚本没有执行或执行失败", "可能原因：WebView 内核版本过低、脚本被拦截。");
+        }, 6000);
+      })();
+    </script>
   </head>
 
   <body>
-    <div id="app"></div>
+    <div id="app">
+      <div style="padding: 24px; font: 16px/1.6 sans-serif; color: #334155">正在启动百炼助手…</div>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

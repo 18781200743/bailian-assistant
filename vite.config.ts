@@ -9,6 +9,11 @@ export default defineConfig(() => ({
   // 相对路径，安卓 WebView 用 file:///android_asset/web/index.html 加载也能找到 assets
   base: "./",
   plugins: [vue()],
+  build: {
+    // 兼容较老的安卓 WebView 内核，避免新语法直接导致白屏
+    target: ["es2017", "chrome61"],
+    cssTarget: "chrome61",
+  },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
