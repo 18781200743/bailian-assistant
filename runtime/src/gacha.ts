@@ -416,6 +416,7 @@ async function step(): Promise<void> {
       stop("已抽到目标：" + hero.name + "（品级 " + hero.quality + "）");
       return;
     }
+    state.action = "放弃 " + hero.name + "…";
     const result = await withTimeout<any>(svc[g.abandon](1, contextId, 0), 12000, "放弃候选");
     if (!alive()) return;
     const rsp = result && (result.rsp || result);
@@ -443,6 +444,7 @@ async function step(): Promise<void> {
           price = 0;
         }
       }
+      state.action = "刷新候选…";
       const rr = await withTimeout<any>(svc[g.refresh.call](mode, contextId, 0), 12000, "刷新候选");
       if (!alive()) return;
       const rrsp = rr && (rr.rsp || rr);
@@ -469,6 +471,7 @@ async function step(): Promise<void> {
     if (!Number.isSafeInteger(drawBet) || drawBet <= 0) throw new Error("招募倍率无效");
   }
 
+  state.action = "抽卡中…";
   const result = await withTimeout<any>(svc[g.draw](contextId, drawBet, 0), 15000, "抽卡");
   if (!alive()) return;
   const rsp = result && (result.rsp || result);
