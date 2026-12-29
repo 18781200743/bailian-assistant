@@ -1093,6 +1093,33 @@ fn gacha_stop(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> 
 }
 
 #[tauri::command]
+fn gacha_clear_stats(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let snapshot = {
+        let Ok(mut data) = state.data.lock() else {
+            return Ok(());
+        };
+        if data.gacha.running {
+            return Ok(());
+        }
+        data.gacha.stats = GachaStats::default();
+        data.gacha.records.clear();
+        data.gacha.counters.clear();
+        data.gacha.last_hero = None;
+        data.gacha.error.clear();
+        data.gacha.stop_reason.clear();
+        data.gacha.action = "统计已清空".to_string();
+        data.gacha.clone()
+    };
+    emit_gacha(&app, &snapshot);
+    if let Some(window) = app.get_webview_window(GAME_LABEL) {
+        let _ = window.eval(
+            "try{window.__bailianGacha&&window.__bailianGacha.clearStats();}catch(e){}",
+        );
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn gacha_reset(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let snapshot = {
         let Ok(mut data) = state.data.lock() else {
@@ -1555,6 +1582,7 @@ pub fn run() {
             gacha_start,
             gacha_stop,
             gacha_reset,
+            gacha_clear_stats,
             get_fastfarm_state,
             report_fastfarm,
             fastfarm_start,

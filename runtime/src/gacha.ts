@@ -764,6 +764,19 @@ function stopGacha(reason?: string): GachaPayload {
 }
 
 /** 强制重置：停止抽卡、清理游戏客户端的招募忙碌标记并刷新面板。 */
+function clearStats(): GachaPayload {
+  if (state.running) return snapshot();
+  state.stats = { draws: 0, kept: 0, abandoned: 0, refreshes: 0, greenSpent: 0, redAppear: 0 };
+  state.records = Object.create(null);
+  state.counters = Object.create(null);
+  state.lastHero = null;
+  state.error = "";
+  state.stopReason = "";
+  state.action = "统计已清空";
+  pushState(true);
+  return snapshot();
+}
+
 function resetState(): GachaPayload {
   stop("已重置抽卡状态");
   state.busySince = 0;
@@ -830,6 +843,7 @@ function bootstrap(): void {
     pool: poolInfo,
     start,
     stop: stopGacha,
+    clearStats,
     reset: resetState,
     dispose: () => {
       state.running = false;

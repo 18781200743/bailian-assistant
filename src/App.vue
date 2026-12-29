@@ -254,6 +254,9 @@ const gacha = ref<GachaStatus>({
 const gachaFragBase = ref<Record<string, number>>({});
 let gachaFragBaseSet = false;
 const gachaGoldBase = ref<number | null>(null);
+const gachaElapsed = ref(0);
+let gachaStartedAt = 0;
+let gachaClock = 0;
 const gachaGoldSpent = computed(() => {
   const base = gachaGoldBase.value;
   const cur = gacha.value.gold;
@@ -442,7 +445,13 @@ function saveGacha(): void {
 }
 
 function applyGachaState(next: GachaStatus): void {
+  const wasRunning = gacha.value.running;
   gacha.value = next;
+  if (next.running && !wasRunning) {
+    gachaStartedAt = Date.now();
+    gachaElapsed.value = 0;
+  }
+  if (!next.running) gachaStartedAt = 0;
   if (next.running && !gachaFragBaseSet && next.fragments && Object.keys(next.fragments).length) {
     gachaFragBase.value = { ...next.fragments };
     gachaFragBaseSet = true;
@@ -450,6 +459,11 @@ function applyGachaState(next: GachaStatus): void {
   if (next.running && gachaGoldBase.value === null && typeof next.gold === "number") {
     gachaGoldBase.value = next.gold;
   }
+}
+
+function gachaTimeText(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
 function candidateName(item: { heroId: number; name: string }): string {
@@ -476,19 +490,21 @@ async function gachaStart(): Promise<void> {
   gachaFragBase.value = {};
   gachaFragBaseSet = false;
   gachaGoldBase.value = typeof gacha.value.gold === "number" ? gacha.value.gold : null;
+  gachaStartedAt = Date.now();
+  gachaElapsed.value = 0;
   const targets = gachaConfig.targetHeroes.map((id) => String(id));
   try {
     await invoke("gacha_start", {
       opts: {
         targets,
-        keepQuality: gachaConfig.keepRed ? 6 : 0,
+        keepQuality: 0,
         maxDraws: Math.max(0, Math.round(Number(gachaConfig.maxDraws) || 0)),
         delayMs: Math.max(gachaConfig.turbo ? 50 : 300, Math.round(Number(gachaConfig.delayMs) || (gachaConfig.turbo ? 50 : 1200))),
         turbo: gachaConfig.turbo,
-        refresh: gachaConfig.refresh,
+        refresh: false,
         maxGreen: Math.max(0, Number(gachaConfig.maxGreen) || 0),
-        maxBet: gachaConfig.maxBet,
-        alwaysAbandon: gachaConfig.alwaysAbandon,
+        maxBet: true,
+        alwaysAbandon: true,
       },
     });
   } catch (error) {
@@ -496,7 +512,8 @@ async function gachaStart(): Promise<void> {
   }
 }
 
-function onTurboChange(): void {
+function toggleGachaTurbo(): void {
+  gachaConfig.turbo = !gachaConfig.turbo;
   if (gachaConfig.turbo && (gachaConfig.delayMs > 300 || gachaConfig.delayMs < 50)) {
     gachaConfig.delayMs = 50;
   }
@@ -512,13 +529,36 @@ async function gachaStop(): Promise<void> {
   }
 }
 
-async function gachaReset(): Promise<void> {
+async function gachaClear(): Promise<void> {
+  if (gacha.value.running) {
+    gachaError.value = "先点「停止」再清空";
+    return;
+  }
   gachaError.value = "";
+  gachaFragBase.value = {};
+  gachaFragBaseSet = false;
+  gachaGoldBase.value = null;
+  gachaElapsed.value = 0;
+  gachaStartedAt = 0;
   try {
-    await invoke("gacha_reset");
+    await invoke("gacha_clear_stats");
   } catch (error) {
     gachaError.value = String(error);
   }
+}
+
+async function gachaReload(): Promise<void> {
+  gachaError.value = "";
+  try {
+    applyGachaState(await invoke<GachaStatus>("get_gacha_state"));
+  } catch (error) {
+    gachaError.value = String(error);
+  }
+}
+
+function selectAllHeroes(on: boolean): void {
+  gachaConfig.targetHeroes = on ? GACHA_HEROES.map((item) => item.id) : [];
+  saveGacha();
 }
 
 function loadSavedFastFarm(): void {
@@ -757,6 +797,11 @@ onMounted(async () => {
   unlistenGacha = await listen<GachaStatus>("gacha-state", (event) => {
     applyGachaState(event.payload);
   });
+  gachaClock = window.setInterval(() => {
+    if (gacha.value.running && gachaStartedAt) {
+      gachaElapsed.value = Math.floor((Date.now() - gachaStartedAt) / 1000);
+    }
+  }, 1000);
   unlistenFastFarm = await listen<FastFarmStatus>("fastfarm-state", (event) => {
     fastfarm.value = event.payload;
   });
@@ -770,6 +815,7 @@ onUnmounted(() => {
   unlistenFeatures?.();
   unlistenGacha?.();
   unlistenFastFarm?.();
+  if (gachaClock) window.clearInterval(gachaClock);
 });
 </script>
 
@@ -892,37 +938,80 @@ onUnmounted(() => {
     <section v-if="page === 'features'" class="card">
       <div class="status-head">
         <span class="dot" :class="gacha.running ? 'ok' : gacha.ready ? 'wait' : 'idle'"></span>
-        <span class="phase">抽卡</span>
+        <span class="phase">英雄招募</span>
         <span class="open-flag">{{ gacha.running ? "招募中" : gacha.ready ? "已就绪" : "等待面板" }}</span>
       </div>
 
-      <p class="message">{{ gacha.action || gacha.stopReason || gacha.stateReason || "请先打开酒馆/招募界面" }}</p>
+      <p class="message">{{ gacha.action || gacha.stopReason || gacha.stateReason || "打开酒馆/招募界面，再点「开始招募」" }}</p>
+
+      <div class="gacha-settings">
+        <label>
+          <span>抽奖次数</span>
+          <input v-model.number="gachaConfig.maxDraws" type="number" min="0" />
+          <em>0 为无限</em>
+        </label>
+        <label>
+          <span>绿钻消耗</span>
+          <input v-model.number="gachaConfig.maxGreen" type="number" min="0" />
+          <em>0 为不花</em>
+        </label>
+        <label>
+          <span>每次间隔</span>
+          <input v-model.number="gachaConfig.delayMs" type="number" :min="gachaConfig.turbo ? 50 : 300" />
+          <em>毫秒（普通最低 300，极速最低 50）</em>
+        </label>
+      </div>
 
       <dl class="meta">
         <div>
-          <dt>总抽卡</dt>
+          <dt>总次数</dt>
           <dd>{{ gacha.stats.draws }}</dd>
         </div>
         <div>
-          <dt>红卡出现</dt>
+          <dt>红出现</dt>
           <dd>{{ gacha.stats.redAppear }}</dd>
         </div>
         <div>
-          <dt>已放弃</dt>
-          <dd>{{ gacha.stats.abandoned }}</dd>
+          <dt>总消耗</dt>
+          <dd>{{ gachaGoldSpent.toLocaleString() }}</dd>
         </div>
         <div>
           <dt>绿钻消耗</dt>
           <dd>{{ gacha.stats.greenSpent }}</dd>
         </div>
         <div>
-          <dt>金币消耗</dt>
-          <dd>{{ gachaGoldSpent.toLocaleString() }}</dd>
+          <dt>总时间</dt>
+          <dd>{{ gachaTimeText(gachaElapsed) }}</dd>
         </div>
       </dl>
 
+      <div class="actions gacha-btns">
+        <button class="ghost gacha-clear-btn" :disabled="gacha.running" @click="gachaClear">清空</button>
+        <button
+          class="turbo-btn"
+          :class="{ active: gachaConfig.turbo }"
+          @click="toggleGachaTurbo"
+        >
+          {{ gachaConfig.turbo ? "极速：开" : "极速模式" }}
+        </button>
+        <button v-if="!gacha.running" class="gacha-start-btn" :disabled="!status.gameOpen || busy" @click="gachaStart">
+          开始招募
+        </button>
+        <button v-else class="gacha-stop-btn" @click="gachaStop">停止</button>
+      </div>
+
+      <div class="gacha-line2">
+        <span class="gacha-status-text">{{ gacha.action || gacha.stopReason || gacha.stateReason || "待开始" }}</span>
+        <button class="mini-btn" @click="gachaReload">重载</button>
+        <button class="mini-btn" @click="selectAllHeroes(false)">全不选</button>
+        <button class="mini-btn" @click="selectAllHeroes(true)">全选</button>
+      </div>
+
       <div class="gacha-heroes">
-        <div class="gacha-heroes-title">英雄 · 出现 / 命中 / 碎片（红=品级6+）</div>
+        <div class="gacha-hero-head">
+          <span class="gacha-hero-title">最大倍数招募（已选 {{ gachaConfig.targetHeroes.length }}）</span>
+          <span class="gacha-hero-note">出现 / 中 / 碎片（红=品级6+）</span>
+        </div>
         <div class="hero-cards">
           <label
             v-for="hero in GACHA_HEROES"
@@ -942,39 +1031,6 @@ onUnmounted(() => {
             <span class="hero-counter">{{ heroCounter(hero.id) }}</span>
           </label>
         </div>
-      </div>
-
-      <div class="channels">
-        <label><input v-model="gachaConfig.keepRed" type="checkbox" /> 只保留红色（品级≥6）</label>
-        <label><input v-model="gachaConfig.maxBet" type="checkbox" /> 最大倍率</label>
-        <label><input v-model="gachaConfig.turbo" type="checkbox" @change="onTurboChange" /> 极速模式</label>
-        <label><input v-model="gachaConfig.refresh" type="checkbox" /> 目标不在候选时刷新</label>
-        <label><input v-model="gachaConfig.alwaysAbandon" type="checkbox" /> 抽中目标也放弃</label>
-      </div>
-
-      <div class="timing">
-        <label>
-          <span>最多抽</span>
-          <input v-model.number="gachaConfig.maxDraws" type="number" min="0" />
-          <em>次(0不限)</em>
-        </label>
-        <label>
-          <span>间隔</span>
-          <input v-model.number="gachaConfig.delayMs" type="number" :min="gachaConfig.turbo ? 50 : 300" />
-          <em>毫秒</em>
-        </label>
-        <label>
-          <span>绿钻预算</span>
-          <input v-model.number="gachaConfig.maxGreen" type="number" min="0" />
-        </label>
-      </div>
-
-      <div class="actions">
-        <button v-if="!gacha.running" class="primary" :disabled="!status.gameOpen || busy" @click="gachaStart">
-          开始招募
-        </button>
-        <button v-else class="ghost" @click="gachaStop">停止</button>
-        <button class="ghost" :disabled="!status.gameOpen || busy" @click="gachaReset">重置状态</button>
       </div>
 
       <p v-if="gacha.candidates.length" class="hint">
@@ -1426,14 +1482,122 @@ button:disabled {
   accent-color: #2563eb;
 }
 
+.gacha-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: #f6f8fa;
+  border: 1px solid #dde3ea;
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+
+.gacha-settings label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #374151;
+}
+
+.gacha-settings input {
+  width: 70px;
+  padding: 5px 6px;
+  text-align: center;
+}
+
+.gacha-settings em {
+  font-style: normal;
+  font-size: 11px;
+  color: #64748b;
+}
+
+.gacha-btns {
+  align-items: stretch;
+  gap: 8px;
+}
+
+.gacha-btns button {
+  flex: 1;
+  padding: 10px 8px;
+  font-size: 14px;
+  border-radius: 8px;
+}
+
+.gacha-clear-btn {
+  flex: 0.7 !important;
+  background: #e9edf2 !important;
+  color: #374151 !important;
+}
+
+.turbo-btn {
+  background: #fff3e0;
+  color: #b45309;
+}
+
+.turbo-btn.active {
+  background: #e67e22;
+  color: #fff;
+}
+
+.gacha-start-btn {
+  background: #2f9e5f !important;
+  color: #fff !important;
+}
+
+.gacha-stop-btn {
+  background: #c0392b !important;
+  color: #fff !important;
+}
+
+.gacha-line2 {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 10px;
+}
+
+.gacha-status-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: #555;
+  line-height: 1.4;
+  word-break: break-all;
+}
+
+.mini-btn {
+  flex: none;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: #eef1f6;
+  color: #374151;
+  font-size: 11px;
+  font-weight: 500;
+}
+
 .gacha-heroes {
   margin-top: 12px;
 }
 
-.gacha-heroes-title {
-  font-size: 12px;
-  color: #64748b;
+.gacha-hero-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   margin-bottom: 6px;
+}
+
+.gacha-hero-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #1f2937;
+}
+
+.gacha-hero-note {
+  font-size: 11px;
+  color: #64748b;
 }
 
 .hero-cards {
