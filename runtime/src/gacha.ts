@@ -710,7 +710,7 @@ function start(opts: any): GachaPayload {
       keepQuality: Number(o.keepQuality) || 0,
       maxDraws: Math.max(0, Number(o.maxDraws) || 0),
       turbo,
-      delayMs: turbo ? Math.max(20, Number(o.delayMs) || 50) : Math.max(300, Number(o.delayMs) || 1200),
+      delayMs: turbo ? Math.max(50, Number(o.delayMs) || 50) : Math.max(300, Number(o.delayMs) || 1200),
       refresh: Boolean(o.refresh),
       maxGreen: Math.max(0, Number(o.maxGreen) || 0),
       maxBet: o.maxBet !== false,

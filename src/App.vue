@@ -478,7 +478,7 @@ async function gachaStart(): Promise<void> {
         targets,
         keepQuality: gachaConfig.keepRed ? 6 : 0,
         maxDraws: Math.max(0, Math.round(Number(gachaConfig.maxDraws) || 0)),
-        delayMs: Math.max(gachaConfig.turbo ? 20 : 300, Math.round(Number(gachaConfig.delayMs) || (gachaConfig.turbo ? 50 : 1200))),
+        delayMs: Math.max(gachaConfig.turbo ? 50 : 300, Math.round(Number(gachaConfig.delayMs) || (gachaConfig.turbo ? 50 : 1200))),
         turbo: gachaConfig.turbo,
         refresh: gachaConfig.refresh,
         maxGreen: Math.max(0, Number(gachaConfig.maxGreen) || 0),
@@ -489,6 +489,13 @@ async function gachaStart(): Promise<void> {
   } catch (error) {
     gachaError.value = String(error);
   }
+}
+
+function onTurboChange(): void {
+  if (gachaConfig.turbo && (gachaConfig.delayMs > 300 || gachaConfig.delayMs < 50)) {
+    gachaConfig.delayMs = 50;
+  }
+  saveGacha();
 }
 
 async function gachaStop(): Promise<void> {
@@ -926,7 +933,7 @@ onUnmounted(() => {
       <div class="channels">
         <label><input v-model="gachaConfig.keepRed" type="checkbox" /> 只保留红色（品级≥6）</label>
         <label><input v-model="gachaConfig.maxBet" type="checkbox" /> 最大倍率</label>
-        <label><input v-model="gachaConfig.turbo" type="checkbox" /> 极速模式</label>
+        <label><input v-model="gachaConfig.turbo" type="checkbox" @change="onTurboChange" /> 极速模式</label>
         <label><input v-model="gachaConfig.refresh" type="checkbox" /> 目标不在候选时刷新</label>
         <label><input v-model="gachaConfig.alwaysAbandon" type="checkbox" /> 抽中目标也放弃</label>
       </div>
@@ -939,7 +946,7 @@ onUnmounted(() => {
         </label>
         <label>
           <span>间隔</span>
-          <input v-model.number="gachaConfig.delayMs" type="number" min="20" />
+          <input v-model.number="gachaConfig.delayMs" type="number" :min="gachaConfig.turbo ? 50 : 300" />
           <em>毫秒</em>
         </label>
         <label>
