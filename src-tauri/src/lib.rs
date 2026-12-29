@@ -1476,8 +1476,16 @@ async fn open_game_window(
         });
 
     // Windows：给游戏窗口单独的用户数据目录，Cookie/登录态持久化且不和助手界面混用。
+    // 同时关闭 WebView2 后台节流/被遮挡降频（和旧版助手一致），避免游戏窗口被工具窗
+    // 挡住时定时器、游戏循环被浏览器压慢，导致抽卡/地图等接口回调一直不到。
     #[cfg(target_os = "windows")]
     {
+        builder = builder.additional_browser_args(
+            "--disable-background-timer-throttling \
+             --disable-backgrounding-occluded-windows \
+             --disable-renderer-backgrounding \
+             --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,IntensiveWakeUpThrottling,CalculateNativeWinOcclusion",
+        );
         if let Ok(dir) = app.path().app_data_dir() {
             let profile = dir.join("game-profile");
             if std::fs::create_dir_all(&profile).is_ok() {
