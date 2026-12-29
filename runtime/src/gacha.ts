@@ -5,6 +5,7 @@
 
 import { reportGacha, type GachaPayload } from "./host";
 import { detectBuild, mappingForBuild, msgOf } from "./util";
+import { currentMap } from "./revive";
 
 const w = window as unknown as Window & Record<string, any>;
 const now = () => Date.now();
@@ -40,8 +41,37 @@ const state = {
   },
   waitKey: "",
   waitUntil: 0,
+  waitSince: 0,
   timer: 0,
+  run: 0,
 };
+
+/** 给游戏接口调用加超时，避免请求挂起导致整个抽卡流程卡死。 */
+function withTimeout<T>(value: any, ms: number, label: string): Promise<T> {
+  if (!value || typeof value.then !== "function") return Promise.resolve(value as T);
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(label + "超时（" + Math.round(ms / 1000) + " 秒无响应）"));
+    }, ms);
+    Promise.resolve(value).then(
+      (result: T) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        resolve(result);
+      },
+      (cause: unknown) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        reject(cause);
+      },
+    );
+  });
+}
 
 function cfg(): any {
   const build = detectBuild();
@@ -292,6 +322,8 @@ function refreshView(view: any, g: any): void {
 
 function stop(reason?: string): void {
   state.running = false;
+  state.run += 1;
+  state.refreshing = false;
   state.stopReason = reason || "";
   state.action = reason || "已停止";
   if (state.timer) {
@@ -311,6 +343,8 @@ function schedule(delay: number): void {
 }
 
 async function step(): Promise<void> {
+  const token = state.run;
+  const alive = () => state.running && token === state.run;
   const g = cfg();
   const svc = service(g);
   if (busy(svc, g)) {
@@ -338,11 +372,16 @@ async function step(): Promise<void> {
   if (state.waitKey) {
     if (poolKey !== state.waitKey) {
       state.waitKey = "";
+      state.waitSince = 0;
     } else if (now() < state.waitUntil) {
       state.action = "等待候选刷新…";
       return;
+    } else if (state.waitSince && now() - state.waitSince > 5000) {
+      throw new Error("放弃后候选列表长时间没有刷新");
     } else {
-      state.waitKey = "";
+      state.action = "等待候选刷新…";
+      state.waitUntil = now() + 500;
+      return;
     }
   }
   if (poolKey !== state.poolKey) {
@@ -369,15 +408,17 @@ async function step(): Promise<void> {
       stop("已抽到目标：" + hero.name + "（品级 " + hero.quality + "）");
       return;
     }
-    const result = await svc[g.abandon](1, contextId, 0);
+    const result = await withTimeout<any>(svc[g.abandon](1, contextId, 0), 12000, "放弃候选");
+    if (!alive()) return;
     const rsp = result && (result.rsp || result);
     const code = rsp && rsp[g.response.wrapper] && rsp[g.response.wrapper][g.response.code];
     if (code !== g.response.success) throw new Error("放弃候选失败（回执 " + (code === undefined ? "空" : code) + "）");
     state.stats.abandoned += 1;
     refreshView(view, g);
     if (state.opts.turbo) {
+      if (state.waitKey !== poolKey) state.waitSince = now();
       state.waitKey = poolKey;
-      state.waitUntil = now() + 600;
+      state.waitUntil = now() + 700;
     }
     state.action = "放弃 " + hero.name + "，继续抽";
     return;
@@ -394,7 +435,8 @@ async function step(): Promise<void> {
           price = 0;
         }
       }
-      const rr = await svc[g.refresh.call](mode, contextId, 0);
+      const rr = await withTimeout<any>(svc[g.refresh.call](mode, contextId, 0), 12000, "刷新候选");
+      if (!alive()) return;
       const rrsp = rr && (rr.rsp || rr);
       const rcode = rrsp && rrsp[g.response.wrapper] && rrsp[g.response.wrapper][g.response.code];
       if (rcode !== g.response.success) throw new Error("刷新候选失败（回执 " + (rcode === undefined ? "空" : rcode) + "）");
@@ -419,7 +461,8 @@ async function step(): Promise<void> {
     if (!Number.isSafeInteger(drawBet) || drawBet <= 0) throw new Error("招募倍率无效");
   }
 
-  const result = await svc[g.draw](contextId, drawBet, 0);
+  const result = await withTimeout<any>(svc[g.draw](contextId, drawBet, 0), 15000, "抽卡");
+  if (!alive()) return;
   const rsp = result && (result.rsp || result);
   const code = rsp && rsp[g.response.wrapper] && rsp[g.response.wrapper][g.response.code];
   if (code !== g.response.success) throw new Error("抽卡失败（回执 " + (code === undefined ? "空" : code) + "）");
@@ -456,14 +499,17 @@ function tick(): void {
     schedule(state.opts.delayMs);
     return;
   }
+  const token = state.run;
   state.refreshing = true;
   Promise.resolve()
     .then(step)
     .catch((cause) => {
+      if (!state.running || token !== state.run) return;
       state.error = msgOf(cause);
       stop("抽卡异常：" + state.error);
     })
     .then(() => {
+      if (token !== state.run) return;
       state.refreshing = false;
       if (state.running) schedule(state.opts.delayMs);
     });
@@ -498,6 +544,68 @@ function allFragments(g: any): Record<string, number> {
   }
   fragCache = { at: nowMs, data: out };
   return out;
+}
+
+function parseHudAmount(text: string): number | null {
+  const cleaned = String(text || "").replace(/[,\s]/g, "");
+  const match = cleaned.match(/([0-9]+(?:\.[0-9]+)?)([^0-9.]?)/);
+  if (!match) return null;
+  const base = Number(match[1]);
+  if (!Number.isFinite(base)) return null;
+  const unit = (match[2] || "").toLowerCase();
+  let scale = 1;
+  if (unit === "千" || unit === "k") scale = 1e3;
+  else if (unit === "万" || unit === "w") scale = 1e4;
+  else if (unit === "亿") scale = 1e8;
+  else if (unit === "m") scale = 1e6;
+  return Math.round(base * scale);
+}
+
+/** 余额接口读不到金币时，从 HUD 金币数字兜底读取。 */
+function hudGold(g: any): number | null {
+  try {
+    const map = currentMap();
+    const mcfg = map && map.map;
+    if (!mcfg || !mcfg.gold) return null;
+    const cc = w.cc;
+    if (!cc || !cc.director) return null;
+    const root = cc.director.getScene();
+    if (!root) return null;
+    let host: any = null;
+    const stack: any[] = [root];
+    while (stack.length) {
+      const node = stack.pop();
+      if (node && node.name === mcfg.gold.node) {
+        host = node;
+        break;
+      }
+      const children = node.children || [];
+      for (let i = 0; i < children.length; i += 1) stack.push(children[i]);
+    }
+    if (!host) return null;
+    const queue: any[] = [host];
+    let fallback: any = null;
+    while (queue.length) {
+      const node = queue.shift();
+      const comps = node._components || [];
+      for (const comp of comps) {
+        let text: any;
+        try {
+          text = comp && comp.string;
+        } catch (_) {
+          continue;
+        }
+        if (typeof text !== "string") continue;
+        if (node.name === mcfg.gold.label) return parseHudAmount(text);
+        if (!fallback && text) fallback = comp;
+      }
+      const children = node.children || [];
+      for (const child of children) queue.push(child);
+    }
+    return fallback ? parseHudAmount(String(fallback.string || "")) : null;
+  } catch (_) {
+    return null;
+  }
 }
 
 function snapshot(): GachaPayload {
@@ -547,6 +655,13 @@ function snapshot(): GachaPayload {
     } catch (_) {
       gold = null;
       green = null;
+    }
+    if (gold === null) {
+      try {
+        gold = hudGold(g);
+      } catch (_) {
+        gold = null;
+      }
     }
   } catch (cause) {
     stateReason = msgOf(cause);
@@ -601,10 +716,13 @@ function start(opts: any): GachaPayload {
     state.poolKey = "";
     state.waitKey = "";
     state.waitUntil = 0;
+    state.waitSince = 0;
     state.error = "";
     state.stopReason = "";
     state.action = "开始抽卡…";
     state.lastHero = null;
+    state.run += 1;
+    state.refreshing = false;
     state.running = true;
     pushState(true);
     tick();
