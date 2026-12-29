@@ -22,3 +22,11 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Android build outputs / generated assets
+android_app/.gradle
+android_app/build
+android_app/app/build
+android_app/local.properties
+android_app/app/src/main/assets
+android_app/app/src/main/res/mipmap-xxxhdpi

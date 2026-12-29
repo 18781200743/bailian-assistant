@@ -1,0 +1,79 @@
+name: build-apk
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master, main]
+    paths:
+      - "src/**"
+      - "runtime/**"
+      - "src-tauri/scripts/runtime.js"
+      - "src-tauri/mapping.json"
+      - "android_app/**"
+      - "tools/gen_android_assets.mjs"
+      - ".github/workflows/build-apk.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build frontend and runtime
+        run: npm run build
+
+      - name: Prepare Android assets
+        run: node tools/gen_android_assets.mjs
+
+      - name: Install Android SDK packages
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0" >/dev/null
+
+      - name: Build APK (debug signed)
+        working-directory: android_app
+        run: gradle assembleDebug --no-daemon
+
+      - name: Prepare artifact
+        run: |
+          mkdir -p dist-apk
+          cp android_app/app/build/outputs/apk/debug/app-debug.apk dist-apk/Bailian-android.apk
+          ls -lh dist-apk
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Bailian-android-apk
+          path: dist-apk/Bailian-android.apk
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          gh release view android-latest >/dev/null 2>&1 || \
+            gh release create android-latest --title "安卓最新版" --notes "自动构建 APK（debug 签名，可直接安装）"
+          gh release upload android-latest dist-apk/Bailian-android.apk --clobber

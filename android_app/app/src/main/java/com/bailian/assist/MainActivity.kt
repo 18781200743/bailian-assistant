@@ -1,0 +1,67 @@
+package com.bailian.assist
+
+import android.app.Activity
+import android.os.Bundle
+import android.view.KeyEvent
+import android.view.ViewGroup
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import java.lang.ref.WeakReference
+
+class MainActivity : Activity() {
+    private var web: WebView? = null
+
+    inner class ToolJs {
+        @JavascriptInterface
+        fun invoke(request: String): String = HostBridge.invokeTool(request)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        HostBridge.init(applicationContext)
+        val view = WebView(this)
+        view.layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        val settings = view.settings
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        settings.allowFileAccess = true
+        settings.allowContentAccess = true
+        settings.textZoom = 100
+        view.setBackgroundColor(0xFFEEF2F7.toInt())
+        view.addJavascriptInterface(ToolJs(), "__bailianAndroid")
+        view.webChromeClient = WebChromeClient()
+        view.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, url: String?) {
+                HostBridge.onToolPageReady()
+            }
+        }
+        HostBridge.toolWeb = WeakReference(view)
+        web = view
+        setContentView(view)
+        view.loadUrl("file:///android_asset/web/index.html")
+    }
+
+    override fun onResume() {
+        super.onResume()
+        HostBridge.toolWeb = WeakReference(web ?: return)
+    }
+
+    override fun onDestroy() {
+        if (HostBridge.toolWeb?.get() === web) HostBridge.toolWeb = null
+        super.onDestroy()
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK && web?.canGoBack() == true) {
+            web?.goBack()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+}
