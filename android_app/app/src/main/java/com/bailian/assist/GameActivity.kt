@@ -41,6 +41,7 @@ class GameActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         HostBridge.init(applicationContext)
+        WebView.setWebContentsDebuggingEnabled(true)
         instance = this
         mappingJson = runCatching { assets.open("mapping.json").bufferedReader().use { it.readText() } }
             .getOrDefault("{}")

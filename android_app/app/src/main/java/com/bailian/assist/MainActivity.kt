@@ -4,6 +4,8 @@ import android.app.Activity
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.ViewGroup
+import android.util.Log
+import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
@@ -22,6 +24,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         HostBridge.init(applicationContext)
+        WebView.setWebContentsDebuggingEnabled(true)
         val view = WebView(this)
         view.layoutParams = ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -35,10 +38,22 @@ class MainActivity : Activity() {
         settings.textZoom = 100
         view.setBackgroundColor(0xFFEEF2F7.toInt())
         view.addJavascriptInterface(ToolJs(), "__bailianAndroid")
-        view.webChromeClient = WebChromeClient()
+        view.webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(message: ConsoleMessage?): Boolean {
+                if (message != null) Log.d("BailianWeb", "${message.message()} @${message.lineNumber()}")
+                return true
+            }
+        }
         view.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 HostBridge.onToolPageReady()
+            }
+            override fun onReceivedError(
+                view: WebView?,
+                request: android.webkit.WebResourceRequest?,
+                error: android.webkit.WebResourceError?
+            ) {
+                Log.e("BailianWeb", "load error: ${request?.url} ${error?.description}")
             }
         }
         HostBridge.toolWeb = WeakReference(view)
