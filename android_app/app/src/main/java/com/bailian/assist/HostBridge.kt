@@ -177,16 +177,49 @@ object HostBridge {
     }
 
     private fun openGame(): String {
+        val existing = GameActivity.instance
+        if (existing != null && !existing.isFinishing) {
+            bringGameToFront()
+            return ok(login)
+        }
         login.put("gameOpen", true)
         login.put("phase", "loading")
         login.put("message", "正在打开游戏窗口…")
         emit("login-state", login)
-        mainHandler.post {
-            val intent = Intent(appContext, GameActivity::class.java)
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-            appContext.startActivity(intent)
-        }
+        bringGameToFront()
         return ok(login)
+    }
+
+    fun bringGameToFront() {
+        mainHandler.post {
+            try {
+                val intent = Intent(appContext, GameActivity::class.java)
+                intent.addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK
+                        or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                        or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                )
+                appContext.startActivity(intent)
+            } catch (_: Exception) {
+                /* ignore */
+            }
+        }
+    }
+
+    fun bringToolToFront() {
+        mainHandler.post {
+            try {
+                val intent = Intent(appContext, MainActivity::class.java)
+                intent.addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK
+                        or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                        or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                )
+                appContext.startActivity(intent)
+            } catch (_: Exception) {
+                /* ignore */
+            }
+        }
     }
 
     private fun closeGame(): String {

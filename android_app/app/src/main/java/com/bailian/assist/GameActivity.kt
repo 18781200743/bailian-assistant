@@ -2,12 +2,19 @@ package com.bailian.assist
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ViewGroup
+import android.view.WindowManager
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -15,6 +22,8 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.TextView
 import org.json.JSONTokener
 import java.lang.ref.WeakReference
 
@@ -42,6 +51,7 @@ class GameActivity : Activity() {
         super.onCreate(savedInstanceState)
         HostBridge.init(applicationContext)
         WebView.setWebContentsDebuggingEnabled(true)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         instance = this
         mappingJson = runCatching { assets.open("mapping.json").bufferedReader().use { it.readText() } }
             .getOrDefault("{}")
@@ -69,7 +79,12 @@ class GameActivity : Activity() {
         CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
         view.setBackgroundColor(0xFF000000.toInt())
         view.addJavascriptInterface(GameJs(), "__bailianAndroidGame")
-        view.webChromeClient = WebChromeClient()
+        view.webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(message: ConsoleMessage?): Boolean {
+                if (message != null) Log.d("BailianGame", "${message.message()} @${message.lineNumber()}")
+                return true
+            }
+        }
         view.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = false
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -79,13 +94,74 @@ class GameActivity : Activity() {
                 HostBridge.gameWeb = WeakReference(target)
                 val initScript = buildInitScript()
                 target.evaluateJavascript(initScript, null)
+                Log.d("BailianGame", "runtime injected on $url")
+            }
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: android.webkit.WebResourceError?
+            ) {
+                Log.e("BailianGame", "load error: ${request?.url} ${error?.description}")
             }
         }
+
+        // 游戏页作为底层铺满，右上角放一个原生「助手」悬浮球（和旧版一致），点一下切回工具页
+        val root = FrameLayout(this)
+        root.addView(
+            view,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        root.addView(createAssistButton(), FrameLayout.LayoutParams(dp(46), dp(46), Gravity.TOP or Gravity.END).apply {
+            topMargin = dp(12)
+            rightMargin = dp(8)
+        })
         HostBridge.gameWeb = WeakReference(view)
         web = view
-        setContentView(view)
+        setContentView(root)
         view.loadUrl(GAME_URL)
         startGachaPoll()
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
+
+    private fun createAssistButton(): TextView {
+        val size = dp(46)
+        val fab = TextView(this)
+        fab.text = "助手"
+        fab.textSize = 13f
+        fab.typeface = Typeface.DEFAULT_BOLD
+        fab.setTextColor(Color.parseColor("#E6FBFF"))
+        fab.gravity = Gravity.CENTER
+        fab.alpha = 0.92f
+        fab.elevation = dp(6).toFloat()
+        fab.background = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(Color.parseColor("#E61E6E82"), Color.parseColor("#E6082632"))
+        ).apply {
+            shape = GradientDrawable.OVAL
+            setStroke(dp(2), Color.parseColor("#E68CF0FF"))
+        }
+        fab.setOnClickListener { openToolPage() }
+        return fab
+    }
+
+    private fun openToolPage() {
+        try {
+            val intent = android.content.Intent(this, MainActivity::class.java)
+            intent.addFlags(android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            startActivity(intent)
+        } catch (e: Exception) {
+            Log.e("BailianGame", "open tool page failed: ${e.message}")
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        // 返回键不关闭游戏窗口，而是回到工具页（避免误触把游戏页销毁）
+        openToolPage()
     }
 
     private fun buildInitScript(): String {

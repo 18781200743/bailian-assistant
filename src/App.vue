@@ -290,6 +290,7 @@ const fastfarmSelected = ref<string[]>([...FAST_ROUTE]);
 const fastfarmError = ref("");
 
 const page = ref<"home" | "features">("home");
+const isAndroid = typeof (window as unknown as { __bailianAndroid?: unknown }).__bailianAndroid !== "undefined";
 const busy = ref(false);
 const errorText = ref("");
 const reviveError = ref("");
@@ -834,6 +835,10 @@ onUnmounted(() => {
       <button class="tab" :class="{ active: page === 'features' }" @click="page = 'features'">功能模块</button>
     </nav>
 
+    <div v-if="isAndroid && status.gameOpen" class="return-bar">
+      <button class="primary" :disabled="busy" @click="openGame">返回游戏（脚本继续运行）</button>
+    </div>
+
     <section v-if="page === 'home'" class="card">
       <div class="status-head">
         <span class="dot" :class="phaseTone"></span>
@@ -857,7 +862,7 @@ onUnmounted(() => {
 
       <div class="actions">
         <button class="primary" :disabled="busy" @click="openGame">
-          {{ status.gameOpen ? "显示游戏窗口" : "打开游戏窗口" }}
+          {{ status.gameOpen ? "返回游戏窗口" : "打开游戏窗口" }}
         </button>
         <button class="ghost" :disabled="busy || !status.gameOpen" @click="closeGame">
           关闭游戏窗口
@@ -1179,6 +1184,7 @@ onUnmounted(() => {
         <li>点「打开游戏窗口」，使用手机验证码登录；登录页已自动补上微信扫码入口。</li>
         <li>登录成功后这里会自动显示「已登录」和当前客户端版本。</li>
         <li>登录完成后，点上方「功能模块」使用快速复活等功能。</li>
+        <li>安卓：进游戏后点右上角「助手」悬浮球呼出本页；开启脚本后点「返回游戏」，脚本会在游戏窗口里自动执行。</li>
       </ol>
     </section>
 
@@ -1188,6 +1194,7 @@ onUnmounted(() => {
         <li>先打开游戏窗口并完成登录，进入地图后开启「快速复活」。</li>
         <li>默认使用传送回营地复活（免费）：英雄倒地后自动结束战斗并回营地复活，再传回原位。</li>
         <li>全灭时会自动点放弃并处理确认弹窗，回城复活后自动回到原地图。</li>
+        <li>安卓：在工具页点顶部「返回游戏」回到游戏窗口；游戏窗口右上角「助手」悬浮球可随时切回工具页。</li>
       </ol>
     </section>
   </main>
@@ -1267,6 +1274,11 @@ body {
   border-radius: 12px;
   padding: 5px;
   box-shadow: 0 4px 14px rgba(15, 23, 42, 0.05);
+}
+
+.return-bar {
+  display: flex;
+  margin-bottom: 12px;
 }
 
 .tab {

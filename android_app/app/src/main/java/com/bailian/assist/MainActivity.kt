@@ -64,7 +64,11 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        HostBridge.toolWeb = WeakReference(web ?: return)
+        val view = web ?: return
+        HostBridge.toolWeb = WeakReference(view)
+        // 从游戏页切回来 / 首次显示时同步一次最新状态
+        HostBridge.onToolPageReady()
+        view.postDelayed({ HostBridge.onToolPageReady() }, 250)
     }
 
     override fun onDestroy() {
@@ -73,9 +77,16 @@ class MainActivity : Activity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_BACK && web?.canGoBack() == true) {
-            web?.goBack()
-            return true
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            // 游戏窗口开着时，返回键先回到游戏，避免误退出工具页
+            if (GameActivity.instance != null) {
+                HostBridge.bringGameToFront()
+                return true
+            }
+            if (web?.canGoBack() == true) {
+                web?.goBack()
+                return true
+            }
         }
         return super.onKeyDown(keyCode, event)
     }
