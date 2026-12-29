@@ -452,6 +452,11 @@ function applyGachaState(next: GachaStatus): void {
   }
 }
 
+function candidateName(item: { heroId: number; name: string }): string {
+  const hit = GACHA_HEROES.find((hero) => hero.id === Number(item.heroId));
+  return hit ? hit.name : item.name;
+}
+
 /** 格式：出现 / 命中 / 本次获得碎片（和旧版助手一致）。 */
 function heroCounter(heroId: number): string {
   const key = String(heroId);
@@ -965,7 +970,7 @@ onUnmounted(() => {
       <p v-if="gacha.candidates.length" class="hint">
         当前候选：
         <template v-for="(item, idx) in gacha.candidates" :key="item.heroId + '-' + idx">
-          {{ item.name }}({{ item.quality }}){{ item.selected ? "[已占]" : "" }}{{ idx < gacha.candidates.length - 1 ? "、" : "" }}
+          {{ candidateName(item) }}({{ item.quality }}){{ item.selected ? "[已占]" : "" }}{{ idx < gacha.candidates.length - 1 ? "、" : "" }}
         </template>
       </p>
       <p v-if="gachaError || gacha.error" class="error">{{ gachaError || gacha.error }}</p>

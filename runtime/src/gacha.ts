@@ -158,12 +158,22 @@ function heroNames(g: any): Record<string, string> {
   return table;
 }
 
+const HERO_NAME_FALLBACK: Record<number, string> = {
+  84007: "敖丙", 84008: "雅丽娜", 84013: "乌瑟尔", 84016: "卡卡西",
+  84017: "达斯坦", 84018: "杜康", 85001: "李白", 85002: "玛法里奥",
+  82005: "莱特宁", 83003: "王昭君", 83027: "史矛革", 83030: "卡尔",
+  83031: "吉尔", 84003: "亚瑟", 84005: "缘壹", 84009: "拉斐尔",
+  84011: "谢必安", 84014: "莉娜", 84019: "甘道夫",
+};
+
 function heroName(id: number, g: any): string {
   const table = heroNames(g);
   const full = table[g.hero.namePrefix + id];
-  if (typeof full !== "string" || !full) return "";
-  const parts = full.split(/[·・－\-]/);
-  return String(parts[parts.length - 1] || full).trim();
+  if (typeof full === "string" && full) {
+    const parts = full.split(/[·・－\-]/);
+    return String(parts[parts.length - 1] || full).trim();
+  }
+  return HERO_NAME_FALLBACK[Number(id)] || "";
 }
 
 function heroInfo(id: number, g: any): { id: number; name: string; quality: number } {
