@@ -145,11 +145,16 @@ function sweepGuide(): void {
   }
 }
 
+function isWechatLink(link: string): boolean {
+  return /^https:\/\/open\.weixin\.qq\.com\/connect\/qrconnect\?/.test(String(link || ""));
+}
+
 /** 给手机 H5 登录页补上官方微信扫码入口（与旧版助手保持同一行为）。 */
 function ensureWechatLogin(): void {
   try {
     let link = safeGet("wxPcLoginLink");
-    if (!link) {
+    // 手机 UA 下游戏接口可能不返回 wxPcLoginLink，或写入 "undefined"/"null"，这里统一修正成官方扫码链接
+    if (!isWechatLink(link)) {
       const appid = w.AladinConfig?.appIdConfig?.h5 || DEFAULT_APPID;
       link =
         `https://open.weixin.qq.com/connect/qrconnect?appid=${QR_APPID}` +
@@ -161,17 +166,38 @@ function ensureWechatLogin(): void {
         /* ignore */
       }
     }
+    // 兼容登录页放在 iframe（phone.html）或直接渲染在顶层页面的情况，不依赖 iframe.src 判断
+    const docs: Document[] = [];
+    try {
+      if (document) docs.push(document);
+    } catch (_) {
+      /* ignore */
+    }
     const frames = document.querySelectorAll("iframe");
     for (let i = 0; i < frames.length; i += 1) {
-      const frame = frames[i];
-      if (!String(frame.src || "").includes("phone.html")) continue;
-      const doc = frame.contentDocument;
-      if (!doc) continue;
-      const section = doc.getElementById("other-login-section");
-      if (section && section.style.display !== "flex") {
-        section.style.display = "flex";
+      try {
+        const doc = frames[i].contentDocument;
+        if (doc) docs.push(doc);
+      } catch (_) {
+        /* 跨域 iframe 忽略 */
       }
-      break;
+    }
+    for (const doc of docs) {
+      try {
+        const section = doc.getElementById("other-login-section") as HTMLElement | null;
+        if (!section) continue;
+        section.style.setProperty("display", "flex", "important");
+        const loginItems = section.querySelectorAll("img, button, a");
+        for (let j = 0; j < loginItems.length; j += 1) {
+          const item = loginItems[j] as HTMLElement;
+          if (item.style.display === "none" || item.style.visibility === "hidden") {
+            item.style.setProperty("display", "block", "important");
+            item.style.setProperty("visibility", "visible", "important");
+          }
+        }
+      } catch (_) {
+        /* ignore */
+      }
     }
   } catch (_) {
     /* 跨域 iframe 或游戏改版时忽略 */
@@ -240,13 +266,16 @@ function boot(): void {
     const payload = computeState();
     w.__bailianLoginSnapshot = payload;
 
-    // 登录前：只在登录页做轻量 DOM 辅助；登录后不再跑任何扫描。
-    if (payload.phase !== "logged_in" && isGameHost() && document.body) {
-      if (!guideSweepDone) {
-        sweepGuide();
-        guideSweepDone = true;
+    // 登录页辅助：本地上次登录缓存可能让阶段仍是 logged_in，但登录页其实已经弹出来了，
+    // 所以微信扫码入口每个 tick 都补一次，不按 phase 跳过。
+    if (isGameHost() && document.body) {
+      if (payload.phase !== "logged_in") {
+        if (!guideSweepDone) {
+          sweepGuide();
+          guideSweepDone = true;
+        }
+        sweepGuideOnceForMasks();
       }
-      sweepGuideOnceForMasks();
       ensureWechatLogin();
     }
 
