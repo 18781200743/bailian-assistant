@@ -1002,6 +1002,55 @@ fn report_gacha(app: AppHandle, state: State<'_, AppState>, payload: GachaPayloa
     emit_gacha(&app, &snapshot);
 }
 
+/// 由宿主定时主动读取旧版抽卡脚本快照（等价旧版 Python 每 600ms 通过 CDP 轮询），
+/// 不依赖游戏页内定时器上报，窗口被遮挡/页面繁忙时界面统计也不会停。
+fn spawn_gacha_poller(app: AppHandle) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let in_flight = Arc::new(AtomicBool::new(false));
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(600));
+        let Some(window) = app.get_webview_window(GAME_LABEL) else {
+            break;
+        };
+        if in_flight.swap(true, Ordering::SeqCst) {
+            continue;
+        }
+        let flag = in_flight.clone();
+        let app_cb = app.clone();
+        let js = "(function(){try{var g=window.__zzGacha;if(!g||typeof g.snapshot!=='function')return '';return JSON.stringify(g.snapshot());}catch(e){return '';}})()";
+        let result = window.eval_with_callback(js, move |result| {
+            flag.store(false, Ordering::SeqCst);
+            let raw = match serde_json::from_str::<serde_json::Value>(&result) {
+                Ok(serde_json::Value::String(text)) => text,
+                Ok(other) => other.to_string(),
+                Err(_) => result.clone(),
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "null" {
+                return;
+            }
+            let Ok(snapshot) = serde_json::from_str::<GachaPayload>(trimmed) else {
+                return;
+            };
+            let payload = sanitize_gacha(snapshot);
+            let snap = {
+                let state = app_cb.state::<AppState>();
+                let Ok(mut data) = state.data.lock() else {
+                    return;
+                };
+                // 宿主主动轮询时，如果游戏页里已经重新开始/停止，以页面状态为准
+                store_gacha_report(&mut data, payload);
+                data.gacha.clone()
+            };
+            emit_gacha(&app_cb, &snap);
+        });
+        if result.is_err() {
+            in_flight.store(false, Ordering::SeqCst);
+        }
+    });
+}
+
 fn spawn_gacha_watchdog(app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(1));
@@ -1496,6 +1545,7 @@ async fn open_game_window(
 
     match builder.build() {
         Ok(_) => {
+            spawn_gacha_poller(app.clone());
             let snapshot = snapshot_login(&state);
             emit_login(&app, &snapshot);
             Ok(snapshot)

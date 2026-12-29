@@ -3,8 +3,6 @@
  * 只额外把 snapshot 定时上报给新版宿主界面。
  */
 
-import { reportGacha, type GachaPayload } from "./host";
-
 
 (() => {
   const VERSION = 16;
@@ -653,51 +651,10 @@ import { reportGacha, type GachaPayload } from "./host";
 })();
 
 
-// ???????????????????? Python ? 600ms ?? CDP ??????
+// 兼容新版宿主命令入口（快照由宿主定时主动读取，和旧版 Python CDP 轮询一致）
 (function () {
   const w = window as any;
-  if (!w.__bailianGacha && w.__zzGacha) w.__bailianGacha = w.__zzGacha;
-  w.setInterval(function () {
-    try {
-      const g = w.__zzGacha;
-      if (!g || typeof g.snapshot !== 'function') return;
-      w.__bailianGacha = g;
-      const s = g.snapshot();
-      const num = function (v) { const n = Number(v); return Number.isFinite(n) ? n : 0; };
-      const payload: GachaPayload = {
-        ready: !!s.ready,
-        stateReason: String(s.stateReason || ''),
-        running: !!s.running,
-        action: String(s.action || ''),
-        error: String(s.error || ''),
-        stopReason: String(s.stopReason || ''),
-        lastHero: s.lastHero ? { id: num(s.lastHero.id), name: String(s.lastHero.name || ''), quality: num(s.lastHero.quality) } : null,
-        stats: {
-          draws: num(s.stats && s.stats.draws),
-          kept: num(s.stats && s.stats.kept),
-          abandoned: num(s.stats && s.stats.abandoned),
-          refreshes: num(s.stats && s.stats.refreshes),
-          greenSpent: num(s.stats && s.stats.greenSpent),
-          redAppear: num(s.stats && s.stats.redAppear),
-        },
-        candidates: Array.isArray(s.candidates) ? s.candidates.map(function (c) {
-          return { heroId: num(c.heroId), name: String(c.name || ''), quality: num(c.quality), selected: !!c.selected };
-        }) : [],
-        records: Array.isArray(s.records) ? s.records.map(function (r) {
-          return { id: num(r.id), name: String(r.name || ''), quality: num(r.quality), count: num(r.count) };
-        }) : [],
-        counters: s.counters || {},
-        fragments: s.fragments || {},
-        gold: typeof s.gold === 'number' && Number.isFinite(s.gold) ? s.gold : null,
-        green: typeof s.green === 'number' && Number.isFinite(s.green) ? s.green : null,
-        contextId: s.contextId === undefined ? null : s.contextId,
-        bet: s.bet === undefined ? null : s.bet,
-        drawCount: s.drawCount === undefined ? null : s.drawCount,
-        build: String(s.build || ''),
-      };
-      reportGacha(payload);
-    } catch (_) { /* ignore */ }
-  }, 800);
+  if (w.__zzGacha) w.__bailianGacha = w.__zzGacha;
 })();
 
 export {};
