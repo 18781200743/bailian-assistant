@@ -98,30 +98,67 @@ interface Pick {
 function pickUpgrade(model: any, svc: any, inv: any, t: any): Pick | null {
   const rows = Array.isArray(model[t.rows]) ? model[t.rows] : [];
   const candidates: Pick[] = [];
+  const seen = new Set<string>();
+  const pushCandidate = (id: number, advanced: boolean, row: number): void => {
+    if (!(id > 0)) return;
+    const key = (advanced ? "a" : "n") + id;
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push({ id, advanced, row });
+  };
+
+  let curNormal = 0;
+  let curAdvanced = 0;
+  try {
+    curNormal = num(model[t.normalLevel]);
+  } catch (_) {
+    /* ignore */
+  }
+  try {
+    curAdvanced = num(model[t.advancedLevel]);
+  } catch (_) {
+    /* ignore */
+  }
+
+  let nextNormal: Pick | null = null;
+  let nextAdvanced: Pick | null = null;
   for (const row of rows) {
     if (!row) continue;
-    let visible = true;
-    try {
-      visible = row[t.rowVisible] !== false;
-    } catch (_) {
-      visible = true;
-    }
-    if (!visible) continue;
+    const rowLevel = num(row[t.rowLevel]);
+    // 注意：不要用 row.QWUH 过滤行！游戏里高阶行的 QWUH 会被进阶训练进度影响，
+    // 普通训练的下一节点可能在 QWUH=false 的行里，过滤掉会误报“材料不足”。
     const cells = Array.isArray(row[t.cells]) ? row[t.cells] : [];
     for (const cell of cells) {
       if (!cell) continue;
-      if (!cell[t.cellUnlocked] || cell[t.cellOwned]) continue;
       const id = num(cell[t.cellId]);
-      if (id > 0) candidates.push({ id, advanced: Boolean(cell[t.cellAdvanced]), row: num(row[t.rowLevel]) });
+      if (!(id > 0)) continue;
+      if (cell[t.cellUnlocked] && !cell[t.cellOwned]) {
+        pushCandidate(id, Boolean(cell[t.cellAdvanced]), rowLevel);
+      }
+      if (id > curNormal && (!nextNormal || id < nextNormal.id)) {
+        nextNormal = { id, advanced: false, row: rowLevel };
+      }
     }
     const advCell = row[t.rowAdvanced];
     if (advCell) {
       const advId = num(advCell[t.cellId]);
-      if (advId > 0 && advCell[t.cellUnlocked] && !advCell[t.cellOwned]) {
-        candidates.push({ id: advId, advanced: true, row: num(row[t.rowLevel]) });
+      if (advId > 0) {
+        if (advCell[t.cellUnlocked] && !advCell[t.cellOwned]) {
+          pushCandidate(advId, true, rowLevel);
+        }
+        if (advId > curAdvanced && (!nextAdvanced || advId < nextAdvanced.id)) {
+          nextAdvanced = { id: advId, advanced: true, row: rowLevel };
+        }
       }
     }
   }
+
+  // 兜底：只有游戏节点状态标记完全没刷新出来时，才按当前进度找下一级节点
+  if (!candidates.length) {
+    if (nextNormal) pushCandidate(nextNormal.id, nextNormal.advanced, nextNormal.row);
+    if (nextAdvanced) pushCandidate(nextAdvanced.id, nextAdvanced.advanced, nextAdvanced.row);
+  }
+
   for (const pick of candidates) {
     const cost = costOf(svc, t, pick.id, pick.advanced);
     if (!cost) continue;
