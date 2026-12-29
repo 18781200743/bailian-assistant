@@ -92,6 +92,20 @@ const FEATURES_KEY = "bailian.features.config.v1";
 const GACHA_KEY = "bailian.gacha.config.v1";
 const FASTFARM_KEY = "bailian.fastfarm.config.v1";
 const RED_GAPS = ["1-10", "10-50", "50-100", "100-200"];
+
+interface TrainingStatus {
+  enabled: boolean;
+  busy: boolean;
+  action: string;
+  error: string;
+  upgrades: number;
+  normalLevel: number;
+  advancedLevel: number;
+}
+
+interface TrainingConfig {
+  enabled: boolean;
+}
 const FAST_ROUTE = ["树精长老", "巨型蜘蛛", "岩石巨像", "火焰石像", "疯牛魔王", "剧毒蝎王", "独眼食人魔", "树精领主"];
 
 interface FastFarmStatus {
@@ -288,6 +302,17 @@ const fastfarm = ref<FastFarmStatus>({
 });
 const fastfarmSelected = ref<string[]>([...FAST_ROUTE]);
 const fastfarmError = ref("");
+const training = ref<TrainingStatus>({
+  enabled: false,
+  busy: false,
+  action: "已关闭",
+  error: "",
+  upgrades: 0,
+  normalLevel: 0,
+  advancedLevel: 0,
+});
+const trainingConfig = reactive<TrainingConfig>({ enabled: false });
+const trainingError = ref("");
 
 const page = ref<"home" | "features">("home");
 const isAndroid = typeof (window as unknown as { __bailianAndroid?: unknown }).__bailianAndroid !== "undefined";
@@ -302,6 +327,7 @@ let unlistenTools: UnlistenFn | undefined;
 let unlistenFeatures: UnlistenFn | undefined;
 let unlistenGacha: UnlistenFn | undefined;
 let unlistenFastFarm: UnlistenFn | undefined;
+let unlistenTraining: UnlistenFn | undefined;
 
 const phaseLabel = computed(() => {
   switch (status.value.phase) {
@@ -614,6 +640,18 @@ async function fastfarmStop(): Promise<void> {
   }
 }
 
+async function toggleTraining(): Promise<void> {
+  trainingError.value = "";
+  trainingConfig.enabled = !training.value.enabled;
+  try {
+    training.value = await invoke<TrainingStatus>("set_training_config", {
+      config: { ...trainingConfig },
+    });
+  } catch (error) {
+    trainingError.value = String(error);
+  }
+}
+
 async function refresh(): Promise<void> {
   try {
     status.value = await invoke<LoginStatus>("get_login_state");
@@ -622,6 +660,7 @@ async function refresh(): Promise<void> {
     features.value = await invoke<FeaturesStatus>("get_features_state");
     applyGachaState(await invoke<GachaStatus>("get_gacha_state"));
     fastfarm.value = await invoke<FastFarmStatus>("get_fastfarm_state");
+    training.value = await invoke<TrainingStatus>("get_training_state");
     // 同步界面上次保存的配置到宿主（仅当运行时没在跑时避免覆盖运行状态）
     if (!revive.value.enabled) {
       await invoke("set_revive_config", { config: { ...reviveConfig } });
@@ -636,6 +675,9 @@ async function refresh(): Promise<void> {
       && !features.value.red.enabled
     ) {
       await invoke("set_features_config", { config: { ...featuresConfig, redChannels: { ...featuresConfig.redChannels } } });
+    }
+    if (!training.value.enabled) {
+      await invoke("set_training_config", { config: { ...trainingConfig } });
     }
   } catch (error) {
     errorText.value = String(error);
@@ -805,6 +847,10 @@ onMounted(async () => {
   unlistenFastFarm = await listen<FastFarmStatus>("fastfarm-state", (event) => {
     fastfarm.value = event.payload;
   });
+  unlistenTraining = await listen<TrainingStatus>("training-state", (event) => {
+    training.value = event.payload;
+    trainingConfig.enabled = event.payload.enabled;
+  });
   await refresh();
 });
 
@@ -815,6 +861,7 @@ onUnmounted(() => {
   unlistenFeatures?.();
   unlistenGacha?.();
   unlistenFastFarm?.();
+  unlistenTraining?.();
   if (gachaClock) window.clearInterval(gachaClock);
 });
 </script>
@@ -1094,6 +1141,36 @@ onUnmounted(() => {
       </div>
 
       <p v-if="fastfarmError || fastfarm.error" class="error">{{ fastfarmError || fastfarm.error }}</p>
+    </section>
+
+    <section v-if="page === 'features'" class="card">
+      <div class="status-head">
+        <span class="dot" :class="training.enabled ? 'ok' : 'idle'"></span>
+        <span class="phase">训练营</span>
+        <span class="open-flag">{{ training.enabled ? "自动升级中" : "未开启" }}</span>
+      </div>
+
+      <p class="message">{{ training.action || "材料足够时自动升级训练营" }}</p>
+
+      <dl class="meta">
+        <div>
+          <dt>已自动升级</dt>
+          <dd>{{ training.upgrades }} 次</dd>
+        </div>
+        <div>
+          <dt>当前进度</dt>
+          <dd>{{ training.normalLevel || "—" }} / {{ training.advancedLevel || "—" }}</dd>
+        </div>
+      </dl>
+
+      <div class="actions">
+        <button class="primary" :disabled="!status.gameOpen || busy" @click="toggleTraining">
+          {{ training.enabled ? "关闭自动升级" : "开启自动升级" }}
+        </button>
+      </div>
+
+      <p class="hint">开启后只要普通训练或进阶训练的材料足够就会自动升级，材料不足时自动等待。</p>
+      <p v-if="trainingError || training.error" class="error">{{ trainingError || training.error }}</p>
     </section>
 
     <section v-if="page === 'features'" class="card revive-card">

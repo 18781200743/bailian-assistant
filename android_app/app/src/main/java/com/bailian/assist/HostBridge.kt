@@ -42,6 +42,9 @@ object HostBridge {
     var gacha = JSONObject(
         """{"ready":false,"stateReason":"请先打开酒馆/招募界面","running":false,"action":"","error":"","stopReason":"","lastHero":null,"stats":{"draws":0,"kept":0,"abandoned":0,"refreshes":0,"greenSpent":0,"redAppear":0},"candidates":[],"records":[],"counters":{},"fragments":{},"gold":null,"green":null,"contextId":null,"bet":null,"drawCount":null,"build":""}"""
     )
+    var training = JSONObject(
+        """{"enabled":false,"busy":false,"action":"已关闭","error":"","upgrades":0,"normalLevel":0,"advancedLevel":0,"build":""}"""
+    )
     var lastGachaRaw = ""
 
     var reviveConfig = JSONObject(
@@ -51,6 +54,7 @@ object HostBridge {
     var featuresConfig = JSONObject(
         """{"mobEnabled":false,"mobSeconds":1,"bossEnabled":false,"bossSeconds":3,"chestEnabled":false,"redEnabled":false,"redGap":"100-200","redChannels":{"world":true,"cross":true,"guild":true}}"""
     )
+    var trainingConfig = JSONObject("""{"enabled":false}""")
 
     private var lastConfirmClick = 0L
 
@@ -61,6 +65,7 @@ object HostBridge {
         prefs.getString("reviveConfig", null)?.let { runCatching { mergeInto(reviveConfig, JSONObject(it)) } }
         prefs.getString("toolsConfig", null)?.let { runCatching { mergeInto(toolsConfig, JSONObject(it)) } }
         prefs.getString("featuresConfig", null)?.let { runCatching { mergeInto(featuresConfig, JSONObject(it)) } }
+        prefs.getString("trainingConfig", null)?.let { runCatching { mergeInto(trainingConfig, JSONObject(it)) } }
     }
 
     private fun saveConfig(name: String, value: JSONObject) {
@@ -118,6 +123,7 @@ object HostBridge {
                 "features-state" to features,
                 "gacha-state" to gacha,
                 "fastfarm-state" to fastfarm,
+                "training-state" to training,
             )
             for ((event, payload) in events) {
                 web.evaluateJavascript(
@@ -169,6 +175,9 @@ object HostBridge {
                 "get_fastfarm_state" -> ok(fastfarm)
                 "fastfarm_start" -> fastfarmStart(args.optJSONObject("opts"))
                 "fastfarm_stop" -> fastfarmStop()
+                "get_training_config" -> ok(trainingConfig)
+                "get_training_state" -> ok(training)
+                "set_training_config" -> setTrainingConfig(args.optJSONObject("config"))
                 else -> err("未知命令：$cmd")
             }
         } catch (e: Exception) {
@@ -250,6 +259,9 @@ object HostBridge {
         fastfarm.put("action", "游戏窗口已关闭")
         gacha.put("running", false)
         gacha.put("action", "游戏窗口已关闭")
+        training.put("enabled", false)
+        training.put("busy", false)
+        training.put("action", "游戏窗口已关闭")
         lastGachaRaw = ""
         emit("login-state", login)
         emit("revive-state", revive)
@@ -257,6 +269,7 @@ object HostBridge {
         emit("features-state", features)
         emit("fastfarm-state", fastfarm)
         emit("gacha-state", gacha)
+        emit("training-state", training)
     }
 
     private fun setReviveConfig(config: JSONObject?): String {
@@ -372,6 +385,27 @@ object HostBridge {
         return ok(fastfarm)
     }
 
+    private fun setTrainingConfig(config: JSONObject?): String {
+        if (config != null) {
+            mergeInto(trainingConfig, config)
+            saveConfig("trainingConfig", trainingConfig)
+        }
+        val prev = training.optBoolean("enabled", false)
+        val enabled = trainingConfig.optBoolean("enabled", false)
+        training.put("enabled", enabled)
+        if (enabled && !prev) {
+            training.put("action", "正在开启…")
+            training.put("error", "")
+        } else if (!enabled) {
+            training.put("action", "已关闭")
+            training.put("busy", false)
+            training.put("error", "")
+        }
+        emit("training-state", training)
+        evalGame("try{window.__bailianTraining&&window.__bailianTraining.configure(${trainingConfig});}catch(e){}")
+        return ok(training)
+    }
+
     // ==================== 游戏页上报命令 ====================
 
     fun invokeGame(request: String): String {
@@ -423,9 +457,19 @@ object HostBridge {
                     }
                     ok(JSONObject.NULL)
                 }
+                "report_training" -> {
+                    if (payload != null) {
+                        val merged = JSONObject(training.toString())
+                        mergeInto(merged, payload)
+                        training = merged
+                        emit("training-state", training)
+                    }
+                    ok(JSONObject.NULL)
+                }
                 "get_revive_config" -> ok(reviveConfig)
                 "get_tools_config" -> ok(toolsConfig)
                 "get_features_config" -> ok(featuresConfig)
+                "get_training_config" -> ok(trainingConfig)
                 "get_gacha_state" -> ok(gacha)
                 else -> ok(JSONObject.NULL)
             }

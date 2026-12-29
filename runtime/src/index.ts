@@ -9,3 +9,4 @@ import "./tools";
 import "./features";
 import "./gacha";
 import "./fastfarm";
+import "./training";

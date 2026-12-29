@@ -475,6 +475,40 @@ struct FastFarmStartOpts {
     monsters: Vec<String>,
 }
 
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct TrainingConfig {
+    enabled: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct TrainingPayload {
+    enabled: bool,
+    busy: bool,
+    action: String,
+    error: String,
+    upgrades: u64,
+    normal_level: u64,
+    advanced_level: u64,
+    build: String,
+}
+
+impl Default for TrainingPayload {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            busy: false,
+            action: "已关闭".to_string(),
+            error: String::new(),
+            upgrades: 0,
+            normal_level: 0,
+            advanced_level: 0,
+            build: String::new(),
+        }
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct TitleState {
@@ -484,6 +518,7 @@ struct TitleState {
     features: Option<FeaturesPayload>,
     gacha: Option<GachaPayload>,
     fastfarm: Option<FastFarmPayload>,
+    training: Option<TrainingPayload>,
 }
 
 /// 宿主主动从游戏页读取的运行时快照（不依赖页面 IPC 回传，macOS WKWebView 也稳定）。
@@ -497,6 +532,7 @@ struct RuntimeSnapshot {
     features: Option<FeaturesPayload>,
     fastfarm: Option<FastFarmPayload>,
     gacha: Option<GachaPayload>,
+    training: Option<TrainingPayload>,
 }
 
 struct AppData {
@@ -511,6 +547,8 @@ struct AppData {
     gacha_progress_at: Option<Instant>,
     gacha_progress_sig: String,
     fastfarm: FastFarmPayload,
+    training: TrainingPayload,
+    training_config: TrainingConfig,
     last_confirm_click: Option<Instant>,
 }
 
@@ -533,6 +571,8 @@ impl Default for AppState {
                 gacha_progress_at: None,
                 gacha_progress_sig: String::new(),
                 fastfarm: FastFarmPayload::default(),
+                training: TrainingPayload::default(),
+                training_config: TrainingConfig::default(),
                 last_confirm_click: None,
             }),
         }
@@ -601,6 +641,17 @@ fn store_gacha_report(data: &mut AppData, payload: GachaPayload) {
 
 fn emit_fastfarm(app: &AppHandle, status: &FastFarmPayload) {
     let _ = app.emit_to(MAIN_LABEL, "fastfarm-state", status.clone());
+}
+
+fn emit_training(app: &AppHandle, status: &TrainingPayload) {
+    let _ = app.emit_to(MAIN_LABEL, "training-state", status.clone());
+}
+
+fn sanitize_training(mut payload: TrainingPayload) -> TrainingPayload {
+    payload.action = cap_text(&payload.action, 200);
+    payload.error = cap_text(&payload.error, 200);
+    payload.build = cap_text(&payload.build, 64);
+    payload
 }
 
 fn sanitize_fastfarm(mut payload: FastFarmPayload) -> FastFarmPayload {
@@ -778,6 +829,24 @@ fn push_features_config(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(GAME_LABEL) {
         let script = format!(
             "try{{window.__bailianFeatures&&window.__bailianFeatures.configure({json});}}catch(e){{}}"
+        );
+        let _ = window.eval(script);
+    }
+}
+
+fn push_training_config(app: &AppHandle) {
+    let config = app
+        .state::<AppState>()
+        .data
+        .lock()
+        .map(|guard| guard.training_config.clone())
+        .unwrap_or_default();
+    let Ok(json) = serde_json::to_string(&config) else {
+        return;
+    };
+    if let Some(window) = app.get_webview_window(GAME_LABEL) {
+        let script = format!(
+            "try{{window.__bailianTraining&&window.__bailianTraining.configure({json});}}catch(e){{}}"
         );
         let _ = window.eval(script);
     }
@@ -1080,6 +1149,7 @@ fn apply_runtime_snapshot(app: &AppHandle, snap: RuntimeSnapshot) {
     let mut features_now = None;
     let mut fastfarm_now = None;
     let mut gacha_now = None;
+    let mut training_now = None;
     {
         let state = app.state::<AppState>();
         let Ok(mut data) = state.data.lock() else {
@@ -1136,6 +1206,15 @@ fn apply_runtime_snapshot(app: &AppHandle, snap: RuntimeSnapshot) {
                 gacha_now = Some(data.gacha.clone());
             }
         }
+        if let Some(training) = snap.training {
+            let desired = sanitize_training(training);
+            if serde_json::to_string(&data.training).unwrap_or_default()
+                != serde_json::to_string(&desired).unwrap_or_default()
+            {
+                data.training = desired;
+                training_now = Some(data.training.clone());
+            }
+        }
     }
     if let Some(snapshot) = login_now {
         emit_login(app, &snapshot);
@@ -1158,9 +1237,12 @@ fn apply_runtime_snapshot(app: &AppHandle, snap: RuntimeSnapshot) {
     if let Some(snapshot) = gacha_now {
         emit_gacha(app, &snapshot);
     }
+    if let Some(snapshot) = training_now {
+        emit_training(app, &snapshot);
+    }
 }
 
-/// 宿主每 500ms 主动读取游戏页运行时快照（登录/复活/工具/地图/红包/抽卡/极速快乐），
+/// 宿主每 500ms 主动读取游戏页运行时快照（登录/复活/工具/地图/红包/抽卡/极速快乐/训练营），
 /// 页面 IPC 或标题回传不可用时界面状态仍然会更新；同时负责兜底注入运行时。
 fn spawn_runtime_poller(app: AppHandle) {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1182,7 +1264,7 @@ fn spawn_runtime_poller(app: AppHandle) {
             let injected_cb = injected.clone();
             let app_cb = app.clone();
             let js = r#"(function(){try{
-              if(!window.__bailianFeatures || !window.__bailianRevive || !window.__bailianTools || !window.__zzGacha || !window.__bailianFastFarm){
+              if(!window.__bailianFeatures || !window.__bailianRevive || !window.__bailianTools || !window.__zzGacha || !window.__bailianFastFarm || !window.__bailianTraining){
                 return JSON.stringify({injected:false});
               }
               function snap(v){ try{ return v && typeof v.snapshot==='function' ? v.snapshot() : null; }catch(e){ return null; } }
@@ -1193,7 +1275,8 @@ fn spawn_runtime_poller(app: AppHandle) {
                 tools: snap(window.__bailianTools),
                 features: snap(window.__bailianFeatures),
                 fastfarm: snap(window.__bailianFastFarm),
-                gacha: snap(window.__zzGacha)
+                gacha: snap(window.__zzGacha),
+                training: snap(window.__bailianTraining)
               });
             }catch(e){ return ''; }})()"#;
             let result = window.eval_with_callback(js, move |result| {
@@ -1224,6 +1307,7 @@ fn spawn_runtime_poller(app: AppHandle) {
                     push_revive_config(&app);
                     push_tools_config(&app);
                     push_features_config(&app);
+                    push_training_config(&app);
                     configs_pushed = true;
                 }
             } else {
@@ -1427,6 +1511,67 @@ fn fastfarm_stop(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn get_training_config(state: State<'_, AppState>) -> TrainingConfig {
+    state
+        .data
+        .lock()
+        .map(|guard| guard.training_config.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn get_training_state(state: State<'_, AppState>) -> TrainingPayload {
+    state
+        .data
+        .lock()
+        .map(|guard| guard.training.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn set_training_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: TrainingConfig,
+) -> TrainingPayload {
+    let snapshot = {
+        let Ok(mut data) = state.data.lock() else {
+            return TrainingPayload::default();
+        };
+        let prev_enabled = data.training.enabled;
+        data.training_config = TrainingConfig {
+            enabled: config.enabled,
+        };
+        data.training.enabled = config.enabled;
+        if config.enabled && !prev_enabled {
+            data.training.action = "正在开启…".to_string();
+            data.training.error.clear();
+        } else if !config.enabled {
+            data.training.action = "已关闭".to_string();
+            data.training.busy = false;
+            data.training.error.clear();
+        }
+        data.training.clone()
+    };
+    emit_training(&app, &snapshot);
+    push_training_config(&app);
+    snapshot
+}
+
+#[tauri::command]
+fn report_training(app: AppHandle, state: State<'_, AppState>, payload: TrainingPayload) {
+    let payload = sanitize_training(payload);
+    let snapshot = {
+        let Ok(mut data) = state.data.lock() else {
+            return;
+        };
+        data.training = payload;
+        data.training.clone()
+    };
+    emit_training(&app, &snapshot);
+}
+
+#[tauri::command]
 fn report_revive(app: AppHandle, state: State<'_, AppState>, payload: RevivePayload) {
     let payload = sanitize_revive(payload);
     let (snapshot, confirm_point) = {
@@ -1571,6 +1716,7 @@ fn accept_title_state(app: &AppHandle, title: &str) {
     let mut features_snapshot = None;
     let mut gacha_snapshot = None;
     let mut fastfarm_snapshot = None;
+    let mut training_snapshot = None;
     {
         let state = app.state::<AppState>();
         let Ok(mut data) = state.data.lock() else {
@@ -1600,6 +1746,10 @@ fn accept_title_state(app: &AppHandle, title: &str) {
             data.fastfarm = sanitize_fastfarm(fastfarm);
             fastfarm_snapshot = Some(data.fastfarm.clone());
         }
+        if let Some(training) = parsed.training {
+            data.training = sanitize_training(training);
+            training_snapshot = Some(data.training.clone());
+        }
     }
     if let Some(snapshot) = login_snapshot {
         emit_login(app, &snapshot);
@@ -1621,6 +1771,9 @@ fn accept_title_state(app: &AppHandle, title: &str) {
     }
     if let Some(snapshot) = fastfarm_snapshot {
         emit_fastfarm(app, &snapshot);
+    }
+    if let Some(snapshot) = training_snapshot {
+        emit_training(app, &snapshot);
     }
 }
 
@@ -1669,6 +1822,17 @@ async fn open_game_window(
         data.tools.click_tp.enabled = false;
         data.tools.click_tp.reason = "等待游戏加载…".to_string();
         data.tools.click_tp.error.clear();
+        data.training.enabled = data.training_config.enabled;
+        data.training.busy = false;
+        data.training.error.clear();
+        data.training.upgrades = 0;
+        data.training.normal_level = 0;
+        data.training.advanced_level = 0;
+        data.training.action = if data.training_config.enabled {
+            "等待游戏加载…".to_string()
+        } else {
+            "已关闭".to_string()
+        };
     }
 
     let init_script = build_init_script();
@@ -1710,6 +1874,7 @@ async fn open_game_window(
                     push_revive_config(&page_app);
                     push_tools_config(&page_app);
                     push_features_config(&page_app);
+                    push_training_config(&page_app);
                     // 页面脚本异步加载时，稍后再补推一次配置
                     let delayed = page_app.clone();
                     std::thread::spawn(move || {
@@ -1717,6 +1882,7 @@ async fn open_game_window(
                         push_revive_config(&delayed);
                         push_tools_config(&delayed);
                         push_features_config(&delayed);
+                        push_training_config(&delayed);
                     });
                 }
             }
@@ -1784,7 +1950,7 @@ pub fn run() {
             }
             if matches!(event, WindowEvent::Destroyed) {
                 let app = window.app_handle();
-                let (login_snapshot, revive_snapshot, tools_snapshot) = {
+                let (login_snapshot, revive_snapshot, tools_snapshot, training_snapshot) = {
                     let state = app.state::<AppState>();
                     let Ok(mut data) = state.data.lock() else {
                         return;
@@ -1807,11 +1973,20 @@ pub fn run() {
                     data.tools.click_tp.enabled = false;
                     data.tools.click_tp.error.clear();
                     data.tools.click_tp.reason = "游戏窗口已关闭".to_string();
-                    (data.login.clone(), data.revive.clone(), data.tools.clone())
+                    data.training.enabled = false;
+                    data.training.busy = false;
+                    data.training.action = "游戏窗口已关闭".to_string();
+                    (
+                        data.login.clone(),
+                        data.revive.clone(),
+                        data.tools.clone(),
+                        data.training.clone(),
+                    )
                 };
                 emit_login(app, &login_snapshot);
                 emit_revive(app, &revive_snapshot);
                 emit_tools(app, &tools_snapshot);
+                emit_training(app, &training_snapshot);
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -1842,7 +2017,11 @@ pub fn run() {
             get_fastfarm_state,
             report_fastfarm,
             fastfarm_start,
-            fastfarm_stop
+            fastfarm_stop,
+            get_training_config,
+            get_training_state,
+            set_training_config,
+            report_training
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

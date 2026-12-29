@@ -120,6 +120,17 @@ export interface FastFarmPayload {
   build: string;
 }
 
+export interface TrainingPayload {
+  enabled: boolean;
+  busy: boolean;
+  action: string;
+  error: string;
+  upgrades: number;
+  normalLevel: number;
+  advancedLevel: number;
+  build: string;
+}
+
 interface HostWindow extends Window {
   __TAURI__?: {
     core?: { invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> };
@@ -137,6 +148,7 @@ let lastTools: ToolsPayload | null = null;
 let lastFeatures: FeaturesPayload | null = null;
 let lastGacha: GachaPayload | null = null;
 let lastFastFarm: FastFarmPayload | null = null;
+let lastTraining: TrainingPayload | null = null;
 let titleTimer = 0;
 
 function invokeHost(cmd: string, args: Record<string, unknown>): void {
@@ -156,7 +168,7 @@ function scheduleTitle(): void {
   titleTimer = window.setTimeout(() => {
     titleTimer = 0;
     try {
-      document.title = `BL_STATE:${JSON.stringify({ login: lastLogin, revive: lastRevive, tools: lastTools, features: lastFeatures, gacha: lastGacha, fastfarm: lastFastFarm })}`;
+      document.title = `BL_STATE:${JSON.stringify({ login: lastLogin, revive: lastRevive, tools: lastTools, features: lastFeatures, gacha: lastGacha, fastfarm: lastFastFarm, training: lastTraining })}`;
     } catch (_) {
       /* ignore */
     }
@@ -196,5 +208,11 @@ export function reportGacha(payload: GachaPayload): void {
 export function reportFastFarm(payload: FastFarmPayload): void {
   lastFastFarm = payload;
   invokeHost("report_fastfarm", { payload });
+  scheduleTitle();
+}
+
+export function reportTraining(payload: TrainingPayload): void {
+  lastTraining = payload;
+  invokeHost("report_training", { payload });
   scheduleTitle();
 }
