@@ -5,7 +5,8 @@
 //!  - 快速复活：移植自旧版助手（tp/instant/item/ad/free 等方式，开启才建定时器）
 
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::net::TcpListener;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::webview::PageLoadEvent;
 use tauri::{
@@ -14,6 +15,79 @@ use tauri::{
 
 const GAME_LABEL: &str = "game";
 const MAIN_LABEL: &str = "main";
+
+/// 当前进程的多开实例编号（1 = 主实例，2+ = 第 2、3… 个实例）。
+static INSTANCE_SLOT: OnceLock<u32> = OnceLock::new();
+
+fn requested_instance_slot() -> Option<u32> {
+    if let Ok(value) = std::env::var("BAILIAN_INSTANCE") {
+        if let Ok(slot) = value.trim().parse::<u32>() {
+            if slot >= 1 {
+                return Some(slot);
+            }
+        }
+    }
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if let Some(rest) = arg.strip_prefix("--instance=") {
+            if let Ok(slot) = rest.trim().parse::<u32>() {
+                if slot >= 1 {
+                    return Some(slot);
+                }
+            }
+            continue;
+        }
+        if arg == "--instance" {
+            if let Some(value) = args.next() {
+                if let Ok(slot) = value.trim().parse::<u32>() {
+                    if slot >= 1 {
+                        return Some(slot);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 自动分配实例槽位：用本机端口占位保持整个进程生命周期；
+/// 显式指定 --instance N 时优先用 N，被占用就往后找空位。
+fn claim_instance_slot() -> u32 {
+    *INSTANCE_SLOT.get_or_init(|| {
+        let preferred = requested_instance_slot().unwrap_or(1);
+        for offset in 0..64u32 {
+            let slot = ((preferred.saturating_sub(1) + offset) % 64) + 1;
+            let port = 38940 + slot as u16;
+            if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+                // 监听器故意泄漏，随进程退出自动释放端口
+                Box::leak(Box::new(listener));
+                return slot;
+            }
+        }
+        preferred
+    })
+}
+
+fn current_instance_slot() -> u32 {
+    *INSTANCE_SLOT.get().unwrap_or(&1)
+}
+
+/// 游戏窗口独立的 WebView2 数据目录：每个多开实例保存各自的账号 Cookie。
+#[cfg(target_os = "windows")]
+fn game_profile_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
+    let slot = current_instance_slot();
+    let base = app.path().app_data_dir().ok()?;
+    let dir = if slot <= 1 {
+        base.join("game-profile")
+    } else {
+        base.join(format!("game-profile-{slot}"))
+    };
+    if std::fs::create_dir_all(&dir).is_ok() {
+        Some(dir)
+    } else {
+        None
+    }
+}
 const GAME_TITLE: &str = "百炼游戏";
 
 const GAME_URL: &str = "https://mprogram.boomegg.cn/box/game/wx77200645d1c7f35f/h5?appid=wx77200645d1c7f35f&game_platform=h5";
@@ -1899,11 +1973,8 @@ async fn open_game_window(
              --disable-renderer-backgrounding \
              --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,IntensiveWakeUpThrottling,CalculateNativeWinOcclusion",
         );
-        if let Ok(dir) = app.path().app_data_dir() {
-            let profile = dir.join("game-profile");
-            if std::fs::create_dir_all(&profile).is_ok() {
-                builder = builder.data_directory(profile);
-            }
+        if let Some(profile) = game_profile_dir(&app) {
+            builder = builder.data_directory(profile);
         }
     }
 
@@ -1941,9 +2012,34 @@ fn close_game_window(app: AppHandle) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let slot = claim_instance_slot();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
+        .setup(move |app| {
+            let title = if slot > 1 {
+                format!("百炼助手 #{}", slot)
+            } else {
+                "百炼助手".to_string()
+            };
+            let mut main_builder =
+                WebviewWindowBuilder::new(app, MAIN_LABEL, WebviewUrl::App("index.html".into()))
+                    .title(title)
+                    .inner_size(520.0, 760.0)
+                    .min_inner_size(460.0, 620.0)
+                    .resizable(true);
+            #[cfg(target_os = "windows")]
+            if slot > 1 {
+                if let Ok(base) = app.path().app_local_data_dir() {
+                    let dir = base.join(format!("main-profile-{}", slot));
+                    if std::fs::create_dir_all(&dir).is_ok() {
+                        main_builder = main_builder.data_directory(dir);
+                    }
+                }
+            }
+            main_builder.build()?;
+            Ok(())
+        })
         .on_window_event(|window, event| {
             if window.label() != GAME_LABEL {
                 return;
