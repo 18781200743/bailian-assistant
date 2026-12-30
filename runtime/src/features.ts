@@ -524,6 +524,43 @@ function chestFindNode(name: string, activeOnly: boolean): any {
   return null;
 }
 
+/** 检测背包/装备分解/确认弹窗等其它界面是否打开；打开时自动宝箱必须暂停，避免误点其它按钮。 */
+function chestOtherUiOpen(allowReward: boolean): boolean {
+  try {
+    if (!allowReward) {
+      if (chestFindNode("RewardDisplayView", true) || chestFindNode("Modal_RewardDisplayView", true)) return true;
+    }
+    const cc = w.cc;
+    const scene = cc && cc.director && cc.director.getScene && cc.director.getScene();
+    if (!scene) return false;
+    const stack: any[] = [scene];
+    let guard = 0;
+    while (stack.length && guard < 8000) {
+      guard += 1;
+      const n = stack.pop();
+      if (!n || n.activeInHierarchy === false) continue;
+      const name = String(n.name || "");
+      if (name) {
+        if (
+          name === "BagMainView" ||
+          name === "CommonDiaglogView" ||
+          name === "CommonDialogView" ||
+          name === "ConfirmPopupView" ||
+          name === "PubNewHeroView"
+        ) {
+          return true;
+        }
+        if (/^(Bag|Equip|Disment|Decompose|Dismantle)/i.test(name) && /(View|Popup)$/i.test(name)) return true;
+      }
+      const kids = n.children || [];
+      for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+    }
+  } catch (_) {
+    /* ignore */
+  }
+  return false;
+}
+
 function chestFindPreview(fc: any): any {
   const node = chestFindNode(fc.preview || "FunctionChestPreviewView", true);
   if (!node) return null;
@@ -615,82 +652,16 @@ function chestCloseRewardPopup(info: any): boolean {
       }
     }
     try {
-      if (comp && typeof comp[closeMethod] === "function") comp[closeMethod]();
-      else reward.emit("click", comp || reward);
-      return true;
+      if (comp && typeof comp[closeMethod] === "function") {
+        comp[closeMethod]();
+        return true;
+      }
     } catch (_) {
       /* next */
     }
   }
-  const popup = chestFindNode("Popup", true);
-  if (!popup) return false;
-  const skip: Record<string, boolean> = { TopView: true, SaveArea: true, FunctionChestPreviewView: true };
-  const words = ["确定", "确认", "继续", "点击继续", "关闭", "好的", "知道了", "点击关闭"];
-  const views = popup.children || [];
-  for (let v = 0; v < views.length; v += 1) {
-    const view = views[v];
-    if (!view || !view.activeInHierarchy || skip[view.name]) continue;
-    let hit: any = null;
-    let fallback: any = null;
-    const stack: any[] = [view];
-    let guard = 0;
-    while (stack.length && guard < 600) {
-      guard += 1;
-      const n = stack.pop();
-      if (!n || n.activeInHierarchy === false) continue;
-      const comps = n._components || [];
-      for (let i = 0; i < comps.length; i += 1) {
-        let cls = "";
-        try {
-          cls = w.cc.js.getClassName(comps[i]);
-        } catch (_) {
-          cls = "";
-        }
-        if (cls === "cc.Button" && !fallback) fallback = { node: n, comp: comps[i] };
-        if (cls === "cc.Label") {
-          const text = String(comps[i].string || "").trim();
-          if (words.indexOf(text) >= 0) {
-            hit = n;
-            break;
-          }
-        }
-      }
-      if (hit) break;
-      const kids = n.children || [];
-      for (let j = 0; j < kids.length; j += 1) stack.push(kids[j]);
-    }
-    let target: any = null;
-    if (hit) {
-      let p = hit;
-      let btn: any = null;
-      while (p && p !== popup) {
-        const cs = p._components || [];
-        for (let i = 0; i < cs.length; i += 1) {
-          try {
-            if (w.cc.js.getClassName(cs[i]) === "cc.Button") {
-              btn = cs[i];
-              break;
-            }
-          } catch (_) {
-            /* ignore */
-          }
-        }
-        if (btn) break;
-        p = p.parent;
-      }
-      target = { node: (btn && btn.node) || hit, comp: btn || null };
-    } else if (fallback && /Reward|Result|Award|Obtain|Chest|Tips/i.test(String(view.name))) {
-      target = fallback;
-    }
-    if (target) {
-      try {
-        target.node.emit("click", target.comp || target.node);
-        return true;
-      } catch (_) {
-        /* next */
-      }
-    }
-  }
+  // 不再扫描通用 Popup 去点任意“确定/关闭”按钮：背包/装备分解/确认弹窗都在 Popup 里，
+  // 会自动把别人的对话框点掉，只保留上面两个明确的宝箱奖励视图关闭逻辑。
   return false;
 }
 
@@ -700,7 +671,16 @@ function tickFunctionChest(service: any, info: any): boolean {
   const ts = now();
   if (chest.funcBusy && ts > chest.funcUntil) chest.funcBusy = false;
   if (ts < chest.closeUntil) {
-    if (!chest.funcBusy && chestCloseRewardPopup(info)) chest.closeUntil = now() + 600;
+    // 只有其它界面都没开时才关宝箱自己的奖励弹窗；背包/分解/确认框打开时直接取消
+    if (chestOtherUiOpen(true)) {
+      chest.closeUntil = 0;
+    } else {
+      if (!chest.funcBusy && chestCloseRewardPopup(info)) chest.closeUntil = now() + 300;
+      if (ts < chest.closeUntil) return true;
+    }
+  }
+  if (chestOtherUiOpen(false)) {
+    chest.reason = "检测到背包/分解等界面，已暂停自动宝箱";
     return true;
   }
   if (ts < chest.funcScanAt) return chest.funcBusy;
@@ -738,7 +718,7 @@ function tickFunctionChest(service: any, info: any): boolean {
         chest.count += 1;
         chest.reason = (doubled ? "已双倍领取宝箱（" : "已领取宝箱（") + chest.count + " 次）";
         chest.funcBusy = false;
-        chest.closeUntil = now() + 3500;
+        chest.closeUntil = now() + 2200;
         pushState();
       })
       .catch((cause) => {
@@ -801,6 +781,11 @@ function tickChest() {
     return;
   }
   ensureChestScope(ctx);
+  if (chestOtherUiOpen(false)) {
+    chestStopMove();
+    chest.reason = "检测到背包/分解等界面，已暂停自动宝箱";
+    return;
+  }
   try {
     if (tickFunctionChest(service, info)) {
       chestStopMove();
