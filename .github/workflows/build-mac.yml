@@ -13,8 +13,8 @@ concurrency:
 
 jobs:
   build:
-    # 使用 Intel 版 macOS runner，避免 arm64 runner 长时间排队超时；仍交叉编译 universal 包
-    runs-on: macos-13
+    # macos-13 已于 2025-12-04 下线；使用当前受支持的 Intel runner 交叉编译 universal 包
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
