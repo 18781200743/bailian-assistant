@@ -794,19 +794,21 @@ function tickChest() {
   } catch (_) {
     /* ignore */
   }
-  const openRadius = Math.max(10, Number(info.openRadius) || 45);
-  // 惊喜宝箱
+  const surpriseRadius = Math.max(1, Number(info.surpriseRadius) || 320);
+  // 惊喜宝箱：同一地图位置内（服务端开箱接口只校验地图+位置），默认按监控半径直接开
+  const openRadius = Math.max(10, Number(info.openRadius) || surpriseRadius || 320);
   try {
     const prefix = info.surprisePrefix || "SurpriseChest";
     const list = chestServerPoints(ctx, service, info, prefix);
-    const radius = Math.max(1, Number(info.surpriseRadius) || 320);
+    const radius = surpriseRadius;
     let best: any = null;
     const ts = now();
     for (const item of list) {
       if (chest.done[item.pid]) continue;
       if (chest.retry[item.pid] && chest.retry[item.pid] > ts) continue;
-      if (item.dist === null) continue;
-      if (!best || item.dist < best.dist) best = { pklj: item.pid, dist: item.dist, within: item.dist <= radius };
+      // 坐标算不出来时也按“就在当前地图位置”处理，直接尝试开，不再因为拿不到距离而跳过
+      const dist = item.dist === null ? 0 : item.dist;
+      if (!best || dist < best.dist) best = { pklj: item.pid, dist, within: dist <= radius };
     }
     if (best) {
       if (best.dist <= openRadius) {
