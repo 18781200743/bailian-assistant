@@ -13,7 +13,8 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-latest
+    # 使用 Intel 版 macOS runner，避免 arm64 runner 长时间排队超时；仍交叉编译 universal 包
+    runs-on: macos-13
     steps:
       - uses: actions/checkout@v4
 
