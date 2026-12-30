@@ -524,6 +524,23 @@ function chestFindNode(name: string, activeOnly: boolean): any {
   return null;
 }
 
+function chestBlockedViewName(name: string): boolean {
+  if (!name) return false;
+  if (
+    name === "BagMainView" ||
+    name === "BagOneKeyDismentView" ||
+    name === "BagOneKeyEquipDismentView" ||
+    name === "BagElementalAutoDecomposeView" ||
+    name === "CommonDiaglogView" ||
+    name === "CommonDialogView" ||
+    name === "ConfirmPopupView" ||
+    name === "PubNewHeroView"
+  ) {
+    return true;
+  }
+  return /^(Bag|Equip|Disment|Decompose|Dismantle)/i.test(name) && /(View|Popup)$/i.test(name);
+}
+
 /** 检测背包/装备分解/确认弹窗等其它界面是否打开；打开时自动宝箱必须暂停，避免误点其它按钮。 */
 function chestOtherUiOpen(allowReward: boolean): boolean {
   try {
@@ -533,28 +550,37 @@ function chestOtherUiOpen(allowReward: boolean): boolean {
     const cc = w.cc;
     const scene = cc && cc.director && cc.director.getScene && cc.director.getScene();
     if (!scene) return false;
+    let uiManager: any = null;
+    let nodeHit = false;
     const stack: any[] = [scene];
     let guard = 0;
     while (stack.length && guard < 8000) {
       guard += 1;
       const n = stack.pop();
       if (!n || n.activeInHierarchy === false) continue;
-      const name = String(n.name || "");
-      if (name) {
-        if (
-          name === "BagMainView" ||
-          name === "CommonDiaglogView" ||
-          name === "CommonDialogView" ||
-          name === "ConfirmPopupView" ||
-          name === "PubNewHeroView"
-        ) {
-          return true;
+      if (!nodeHit && chestBlockedViewName(String(n.name || ""))) nodeHit = true;
+      if (!uiManager) {
+        const comps = n._components || [];
+        for (let i = 0; i < comps.length; i += 1) {
+          const c = comps[i];
+          if (c && c.KLML instanceof Map && typeof c.KTGX === "function") {
+            uiManager = c;
+            break;
+          }
         }
-        if (/^(Bag|Equip|Disment|Decompose|Dismantle)/i.test(name) && /(View|Popup)$/i.test(name)) return true;
       }
       const kids = n.children || [];
       for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
     }
+    // 优先按 UI 管理器当前真正打开的视图列表判断，避免把预加载/缓存的界面误判成打开
+    if (uiManager && uiManager.KLML instanceof Map) {
+      let hit = false;
+      uiManager.KLML.forEach((info: any) => {
+        if (info && chestBlockedViewName(String(info.name || ""))) hit = true;
+      });
+      return hit;
+    }
+    return nodeHit;
   } catch (_) {
     /* ignore */
   }
@@ -795,8 +821,9 @@ function tickChest() {
     /* ignore */
   }
   const surpriseRadius = Math.max(1, Number(info.surpriseRadius) || 320);
-  // 惊喜宝箱：同一地图位置内（服务端开箱接口只校验地图+位置），默认按监控半径直接开
-  const openRadius = Math.max(10, Number(info.openRadius) || surpriseRadius || 320);
+  // 惊喜宝箱：同一地图位置内（服务端开箱接口只校验地图+位置），按监控半径直接开。
+  // 注意不要用映射里的 openRadius(20)，否则屏幕里看着就在旁边的箱子也会被判定太远。
+  const openRadius = Math.max(10, surpriseRadius);
   try {
     const prefix = info.surprisePrefix || "SurpriseChest";
     const list = chestServerPoints(ctx, service, info, prefix);
