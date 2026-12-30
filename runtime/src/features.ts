@@ -1067,8 +1067,10 @@ const red = {
   role: "",
   today: 0,
   green: 0,
-  greenSeen: 0,
+  greenSeen: null as number | null,
   greenUntil: 0,
+  exactGreen: 0,
+  exactCount: 0,
   credited: Object.create(null) as Record<string, boolean>,
   handlers: null as Array<{ event: number; handler: any }> | null,
   owner: {},
@@ -1110,22 +1112,38 @@ function loadRedDay() {
     const saved = raw ? JSON.parse(raw) : null;
     if (saved && saved.date === day) {
       red.day = day;
-      red.today = Number(saved.today) || 0;
-      red.green = Number(saved.green) || 0;
+      red.today = Math.max(0, Number(saved.count !== undefined ? saved.count : saved.today) || 0);
+      red.exactGreen = Math.max(0, Number(saved.exactGreen) || 0);
+      red.exactCount = Math.max(0, Number(saved.exactCount) || 0);
+      // 旧版按余额增量记的 green 可能虚高：没有精确记录时先清掉，等 reconcile 用领取记录重算
+      red.green = red.exactCount > 0 ? Math.max(0, Number(saved.green) || 0) : 0;
     } else {
       red.day = day;
       red.today = 0;
       red.green = 0;
+      red.exactGreen = 0;
+      red.exactCount = 0;
     }
   } catch (_) {
     red.day = day;
+    red.green = 0;
+    red.exactGreen = 0;
+    red.exactCount = 0;
   }
-  red.greenSeen = greenBalance() ?? red.greenSeen;
+  red.greenSeen = greenBalance();
 }
 
 function saveRedDay() {
   try {
-    localStorage.setItem(redStoreKey(), JSON.stringify({ date: red.day, today: red.today, green: red.green }));
+    localStorage.setItem(redStoreKey(), JSON.stringify({
+      date: red.day,
+      count: red.today,
+      today: red.today,
+      green: red.green,
+      exactGreen: red.exactGreen,
+      exactCount: red.exactCount,
+      v: 2,
+    }));
   } catch (_) {
     /* ignore */
   }
@@ -1138,8 +1156,11 @@ function rollRedDay() {
     red.day = day;
     red.today = 0;
     red.green = 0;
+    red.exactGreen = 0;
+    red.exactCount = 0;
+    red.credited = Object.create(null);
     red.seen = Object.create(null);
-    red.greenSeen = greenBalance() ?? 0;
+    red.greenSeen = greenBalance();
     saveRedDay();
   }
 }
@@ -1161,18 +1182,26 @@ function greenBalance(): number | null {
   }
 }
 
+/** 显示用：精确金额优先；余额增量只是没拿到精确记录时的兜底，避免把打怪/任务/邮件绿钻算进红包。 */
+function redGreenValue(): number {
+  const exactGreen = Math.max(0, Number(red.exactGreen) || 0);
+  if (red.exactCount > 0) return exactGreen;
+  return Math.max(0, Number(red.green) || 0);
+}
+
 function syncGreen() {
   const balance = greenBalance();
   if (balance === null) return;
-  const delta = balance - red.greenSeen;
-  red.greenSeen = balance;
-  if (delta > 0 && red.green > 0) {
-    red.green += delta;
-  } else if (delta > 0) {
-    red.green += delta;
+  if (red.greenSeen === null || balance < red.greenSeen) {
+    red.greenSeen = balance;
+    return;
   }
-  if (red.enabled) red.reason = `今日已领 ${red.today} 个红包 · ${red.green} 绿钻`;
+  const delta = balance - red.greenSeen;
+  if (delta <= 0) return;
+  red.greenSeen = balance;
+  red.green = Math.max(0, Number(red.green) || 0) + delta;
   saveRedDay();
+  if (red.enabled) red.reason = `今日已领 ${red.today} 个红包 · ${redGreenValue()} 绿钻`;
 }
 
 function registry(): Map<string, any> {
@@ -1709,6 +1738,35 @@ function claim(info: any) {
     rollRedDay();
     red.today += 1;
     saveRedDay();
+    // 精确金额：回包解析到就直接记；没解析到就在缓存更新后再找几次（按编号去重）
+    setTimeout(() => {
+      try {
+        creditFromCache(id);
+      } catch (_) {
+        /* ignore */
+      }
+    }, 0);
+    setTimeout(() => {
+      try {
+        creditFromCache(id);
+      } catch (_) {
+        /* ignore */
+      }
+    }, 350);
+    setTimeout(() => {
+      try {
+        creditFromCache(id);
+      } catch (_) {
+        /* ignore */
+      }
+    }, 1200);
+    setTimeout(() => {
+      try {
+        if (red.infos) delete red.infos[id];
+      } catch (_) {
+        /* ignore */
+      }
+    }, 5000);
     red.greenUntil = now() + 2500;
     setTimeout(() => {
       syncGreen();
@@ -1723,7 +1781,7 @@ function claim(info: any) {
         /* ignore */
       }
     }, 400);
-    red.reason = `今日已领 ${red.today} 个红包 · ${red.green} 绿钻`;
+    red.reason = `今日已领 ${red.today} 个红包 · ${redGreenValue()} 绿钻`;
     pushState();
   };
   const finish = (ok: boolean, code?: number | null) => {
@@ -1763,6 +1821,7 @@ function claim(info: any) {
   }
 }
 
+/** 按红包编号找详情模型：先看最新可领，再强制扫一遍红包来源缓存。 */
 function freshClaimInfo(id: string): any | null {
   try {
     const ctx = red.ctx;
@@ -1772,7 +1831,166 @@ function freshClaimInfo(id: string): any | null {
   } catch (_) {
     /* ignore */
   }
+  try {
+    const ctx = red.ctx;
+    if (!ctx) return null;
+    const fields = ctx.redCfg.fields || {};
+    const listKey = fields.claimList || "JWTZ";
+    const list = packetSources(true);
+    for (let i = 0; i < list.length; i += 1) {
+      const packet = list[i];
+      if (packet && String(packetId(packet)) === String(id) && Array.isArray(packet[listKey])) return packet;
+    }
+  } catch (_) {
+    /* ignore */
+  }
   return null;
+}
+
+function claimInfoFor(id: string, resp?: any): any | null {
+  try {
+    const ctx = red.ctx;
+    const fields = (ctx && ctx.redCfg && ctx.redCfg.fields) || {};
+    const infoKey = fields.claimInfo || "TSXZ";
+    const listKey = fields.claimList || "HYUL";
+    const fromResp = resp && resp[infoKey];
+    if (fromResp && Array.isArray(fromResp[listKey])) return fromResp;
+    const cached = red.infos && red.infos[id];
+    if (cached && Array.isArray(cached[listKey])) return cached;
+  } catch (_) {
+    /* ignore */
+  }
+  return freshClaimInfo(id);
+}
+
+/** 找红包详情里“自己的领取记录”：优先用游戏自带的查找方法（映射 selfRow）。 */
+function selfClaimRow(info: any): any | null {
+  if (!info) return null;
+  const ctx = red.ctx;
+  const cfg = (ctx && ctx.redCfg) || ({} as any);
+  const svc = ctx && ctx.redPacket;
+  const method = cfg.selfRow;
+  if (svc && method && typeof svc[method] === "function") {
+    try {
+      const row = svc[method](info);
+      if (row) return row;
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  try {
+    const fields = cfg.fields || {};
+    const rows = info[fields.claimList || "HYUL"];
+    if (!Array.isArray(rows) || !rows.length) return null;
+    const selfId = redRoleId();
+    const selfKey = fields.claimSelf || "ACHI";
+    const playerKey = fields.claimPlayer || "GZZR";
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      if (!row) continue;
+      if (row[selfKey]) return row;
+      if (selfId && String(row[playerKey] || "") === selfId) return row;
+    }
+  } catch (_) {
+    /* ignore */
+  }
+  return null;
+}
+
+function claimedRowFor(id: string, resp?: any): any | null {
+  const info = claimInfoFor(id, resp);
+  let row = info && selfClaimRow(info);
+  if (!row) {
+    const fresh = freshClaimInfo(id);
+    if (fresh) row = selfClaimRow(fresh);
+  }
+  return row;
+}
+
+/** 精确记一个红包：同一个包只记一次。 */
+function creditRedAmount(id: string, amount: any): number {
+  if (!id) return 0;
+  if (red.credited[id]) return 0;
+  const value = Number(amount);
+  if (!Number.isFinite(value) || value < 0) return 0;
+  red.credited[id] = true;
+  rollRedDay();
+  red.exactGreen = Math.max(0, Number(red.exactGreen || 0) + value);
+  red.exactCount = Math.max(0, Number(red.exactCount || 0) + 1);
+  saveRedDay();
+  if (red.enabled) red.reason = `今日已领 ${red.today} 个红包 · ${redGreenValue()} 绿钻`;
+  return value;
+}
+
+/** 领取回包没带金额时，稍后从游戏红包缓存里找自己那一行补记。 */
+function creditFromCache(id: string): number {
+  if (!id || red.credited[id]) return 0;
+  try {
+    const ctx = red.ctx;
+    const fields = (ctx && ctx.redCfg && ctx.redCfg.fields) || {};
+    const row = claimedRowFor(id);
+    if (!row) return 0;
+    const value = Number(row[fields.claimAmount || "KMEA"]);
+    if (!Number.isFinite(value)) return 0;
+    return creditRedAmount(id, value);
+  } catch (_) {
+    return 0;
+  }
+}
+
+/** 用领取回包直接解析精确金额。 */
+function creditFromClaimResponse(request: any, resp: any): number {
+  try {
+    const ctx = red.ctx;
+    const fields = (ctx && ctx.redCfg && ctx.redCfg.fields) || {};
+    const id = String(request[fields.id || "BGBI"]);
+    const row = claimedRowFor(id, resp);
+    if (!row) return 0;
+    const value = Number(row[fields.claimAmount || "KMEA"]);
+    if (!Number.isFinite(value)) return 0;
+    return creditRedAmount(id, value);
+  } catch (_) {
+    return 0;
+  }
+}
+
+/** 旧版余额增量可能虚高；第一次拿到精确金额前，用游戏缓存里的领取记录重算今天。 */
+function reconcileRedDay(): number {
+  try {
+    if (!red.enabled || !red.ctx || red.today <= 0) return 0;
+    rollRedDay();
+    if (red.exactCount > 0) return 0;
+    const fields = (red.ctx.redCfg && red.ctx.redCfg.fields) || {};
+    const timeKey = fields.time || "UXEH";
+    const amountKey = fields.claimAmount || "KMEA";
+    const seen: Record<string, boolean> = Object.create(null);
+    const rows: Array<{ time: number; amount: number }> = [];
+    const list = packetSources(true);
+    for (let i = 0; i < list.length; i += 1) {
+      const info = list[i];
+      const id = packetId(info);
+      if (!id || seen[id]) continue;
+      const row = selfClaimRow(info);
+      if (!row) continue;
+      const value = Number(row[amountKey]);
+      if (!Number.isFinite(value)) continue;
+      seen[id] = true;
+      rows.push({ time: Number(info[timeKey]) || 0, amount: value });
+    }
+    if (!rows.length) return 0;
+    rows.sort((a, b) => b.time - a.time);
+    const take = rows.slice(0, Math.max(1, red.today));
+    let sum = 0;
+    for (let i = 0; i < take.length; i += 1) sum += take[i].amount;
+    red.exactGreen = sum;
+    red.exactCount = take.length;
+    red.green = 0;
+    saveRedDay();
+    if (red.enabled) red.reason = `今日已领 ${red.today} 个红包 · ${redGreenValue()} 绿钻`;
+    return take.length;
+  } catch (_) {
+    return 0;
+  }
 }
 
 function requestClaim(info: any, fromEvent: boolean, urgent = false) {
@@ -2099,7 +2317,10 @@ function ensureRedSendHook() {
               noteRedTooFast();
               if (finish) finish(false, code);
             } else if (finish) finish(false, code);
-          } else if (finish) finish(true);
+          } else {
+            creditFromClaimResponse(request, resp);
+            if (finish) finish(true);
+          }
         }, () => {
           if (red.claims[claimId]) red.claims[claimId](false);
         });
@@ -2249,11 +2470,22 @@ function enableRed() {
     installRedHooks();
     loadRedDay();
     red.seen = Object.create(null);
-    red.greenSeen = greenBalance() ?? 0;
+    red.greenSeen = greenBalance();
+    // 老版本按余额增量算出的绿钻可能虚高，开启时用领取记录重算今天
+    try {
+      reconcileRedDay();
+    } catch (_) {
+      /* ignore */
+    }
     setTimeout(() => {
       if (!red.enabled) return;
       try {
         scanRedCache();
+      } catch (_) {
+        /* ignore */
+      }
+      try {
+        reconcileRedDay();
       } catch (_) {
         /* ignore */
       }
@@ -2264,7 +2496,7 @@ function enableRed() {
       }
     }, 0);
     resetRedTimer();
-    red.reason = `今日已领 ${red.today} 个红包 · ${red.green} 绿钻`;
+    red.reason = `今日已领 ${red.today} 个红包 · ${redGreenValue()} 绿钻`;
   } catch (cause) {
     red.enabled = false;
     red.reason = "未开启：" + msgOf(cause);
@@ -2295,7 +2527,7 @@ function snapshot(): FeaturesPayload {
       gapMode: red.gapMode,
       channels: { ...red.channels },
       today: red.today,
-      green: red.green,
+      green: redGreenValue(),
       pending: red.pending,
       event: red.event,
       reason: red.reason,
