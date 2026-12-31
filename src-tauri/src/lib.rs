@@ -19,6 +19,9 @@ const MAIN_LABEL: &str = "main";
 /// 当前进程的多开实例编号（1 = 主实例，2+ = 第 2、3… 个实例）。
 static INSTANCE_SLOT: OnceLock<u32> = OnceLock::new();
 
+/// 兼容模式：关闭 WebView2 显卡加速，解决部分 Win10 机器渲染进程崩溃。
+static GAME_COMPAT_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn requested_instance_slot() -> Option<u32> {
     if let Ok(value) = std::env::var("BAILIAN_INSTANCE") {
         if let Ok(slot) = value.trim().parse::<u32>() {
@@ -1435,6 +1438,20 @@ fn spawn_runtime_poller(app: AppHandle) {
                     last_auto_reload = Some(Instant::now());
                     not_injected_since = Some(Instant::now());
                     let _ = window.reload();
+                    if auto_reloads >= 3 {
+                        let snapshot = {
+                            let state = app.state::<AppState>();
+                            let Ok(mut data) = state.data.lock() else {
+                                continue;
+                            };
+                            data.login.phase = "error".to_string();
+                            data.login.message =
+                                "游戏页面渲染崩溃，自动刷新未恢复；请勾选「兼容模式」后关闭并重新打开游戏窗口"
+                                    .to_string();
+                            data.login.clone()
+                        };
+                        emit_login(&app, &snapshot);
+                    }
                 }
             }
         }
@@ -1909,7 +1926,11 @@ fn build_init_script() -> String {
 async fn open_game_window(
     app: AppHandle,
     state: State<'_, AppState>,
+    compat: Option<bool>,
 ) -> Result<LoginStatus, String> {
+    if let Some(enabled) = compat {
+        GAME_COMPAT_MODE.store(enabled, std::sync::atomic::Ordering::SeqCst);
+    }
     if let Some(window) = app.get_webview_window(GAME_LABEL) {
         let _ = window.unminimize();
         let _ = window.show();
@@ -2010,12 +2031,18 @@ async fn open_game_window(
     // 挡住时定时器、游戏循环被浏览器压慢，导致抽卡/地图等接口回调一直不到。
     #[cfg(target_os = "windows")]
     {
-        builder = builder.additional_browser_args(
+        // 与旧脚本保持一致的浏览器参数，避免额外禁用的 ms* 特性在部分 Win10
+        // WebView2 版本上引发渲染进程崩溃；兼容模式再额外关闭显卡加速。
+        let mut args = String::from(
             "--disable-background-timer-throttling \
              --disable-backgrounding-occluded-windows \
              --disable-renderer-backgrounding \
-             --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,IntensiveWakeUpThrottling,CalculateNativeWinOcclusion",
+             --disable-features=IntensiveWakeUpThrottling,CalculateNativeWinOcclusion",
         );
+        if GAME_COMPAT_MODE.load(std::sync::atomic::Ordering::SeqCst) {
+            args.push_str(" --disable-gpu --disable-gpu-compositing");
+        }
+        builder = builder.additional_browser_args(&args);
         if let Some(profile) = game_profile_dir(&app) {
             clear_game_gpu_cache(&profile);
             builder = builder.data_directory(profile);

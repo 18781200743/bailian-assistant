@@ -317,6 +317,7 @@ const trainingError = ref("");
 const page = ref<"home" | "features">("home");
 const isAndroid = typeof (window as unknown as { __bailianAndroid?: unknown }).__bailianAndroid !== "undefined";
 const busy = ref(false);
+const compatMode = ref(false);
 const errorText = ref("");
 const reviveError = ref("");
 const toolsError = ref("");
@@ -363,6 +364,22 @@ const reviveTone = computed(() => {
   if (revive.value.enabled) return revive.value.busy ? "wait" : "ok";
   return revive.value.available ? "idle" : "idle";
 });
+
+function loadCompatMode(): void {
+  try {
+    compatMode.value = localStorage.getItem("bailian_compat_mode") === "1";
+  } catch (_) {
+    compatMode.value = false;
+  }
+}
+
+function saveCompatMode(): void {
+  try {
+    localStorage.setItem("bailian_compat_mode", compatMode.value ? "1" : "0");
+  } catch (_) {
+    /* ignore */
+  }
+}
 
 function loadSavedConfig(): void {
   try {
@@ -756,7 +773,9 @@ async function openGame(): Promise<void> {
   busy.value = true;
   errorText.value = "";
   try {
-    status.value = await invoke<LoginStatus>("open_game_window");
+    status.value = isAndroid
+      ? await invoke<LoginStatus>("open_game_window")
+      : await invoke<LoginStatus>("open_game_window", { compat: compatMode.value });
   } catch (error) {
     errorText.value = String(error);
     await refresh();
@@ -826,6 +845,7 @@ function onTimingChange(): void {
 }
 
 onMounted(async () => {
+  loadCompatMode();
   loadSavedConfig();
   loadSavedTools();
   loadSavedFeatures();
@@ -920,6 +940,11 @@ onUnmounted(() => {
       </dl>
 
       <p v-if="errorText" class="error">{{ errorText }}</p>
+
+      <label v-if="!isAndroid" class="compat-row">
+        <input v-model="compatMode" type="checkbox" @change="saveCompatMode" />
+        <span>兼容模式（页面崩溃/打不开时勾选，关闭显卡加速，关闭游戏窗口后重新打开生效）</span>
+      </label>
 
       <div class="actions">
         <button class="primary" :disabled="busy" @click="openGame">
@@ -1519,6 +1544,22 @@ select:disabled {
   display: flex;
   gap: 10px;
   margin-top: 14px;
+}
+
+.compat-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #475569;
+}
+
+.compat-row input {
+  flex: none;
+  width: auto;
+  margin-top: 2px;
 }
 
 button {
