@@ -47,11 +47,19 @@ interface ToolsStatus {
     count: number;
     last: { x: number; y: number } | null;
   };
+  dodge: {
+    enabled: boolean;
+    reason: string;
+    error: string;
+    count: number;
+    last: { x: number; y: number } | null;
+  };
 }
 
 interface ToolsConfig {
   fogEnabled: boolean;
   clickTpEnabled: boolean;
+  dodgeSkillEnabled: boolean;
 }
 
 interface FeaturesStatus {
@@ -94,6 +102,7 @@ interface FeaturesConfig {
   autoDismantleMaxLevel: number;
   autoDismantleMaxQuality: number;
   autoDismantleIntervalMs: number;
+  autoDismantlePositions: number[];
   redEnabled: boolean;
   redGap: string;
   redChannels: { world: boolean; cross: boolean; guild: boolean };
@@ -112,6 +121,16 @@ const QUALITY_OPTIONS = [
   { value: 4, label: "史诗（紫）及以下" },
   { value: 5, label: "传说（橙）及以下" },
   { value: 6, label: "神话（红）及以下" },
+];
+const POSITION_OPTIONS = [
+  { value: 1, label: "武器" },
+  { value: 2, label: "副手" },
+  { value: 3, label: "腰带" },
+  { value: 4, label: "头盔" },
+  { value: 5, label: "铠甲" },
+  { value: 6, label: "靴子" },
+  { value: 7, label: "手环" },
+  { value: 8, label: "护符" },
 ];
 const AUTO_INTERVAL_PRESETS = [
   { ms: 200, label: "0.2 秒（极速）" },
@@ -244,8 +263,9 @@ const reviveConfig = reactive<ReviveConfig>({
 const tools = ref<ToolsStatus>({
   fog: { enabled: false, reason: "迷雾尚未解锁", hidden: 0 },
   clickTp: { enabled: false, reason: "鼠标瞬移已关闭", error: "", count: 0, last: null },
+  dodge: { enabled: false, reason: "瞬移躲技能已关闭", error: "", count: 0, last: null },
 });
-const toolsConfig = reactive<ToolsConfig>({ fogEnabled: false, clickTpEnabled: false });
+const toolsConfig = reactive<ToolsConfig>({ fogEnabled: false, clickTpEnabled: false, dodgeSkillEnabled: false });
 const features = ref<FeaturesStatus>({
   map: {
     mob: { enabled: false, seconds: 1, reason: "已关闭" },
@@ -285,6 +305,7 @@ const featuresConfig = reactive<FeaturesConfig>({
   autoDismantleMaxLevel: 105,
   autoDismantleMaxQuality: 5,
   autoDismantleIntervalMs: 400,
+  autoDismantlePositions: [1, 2, 3, 4, 5, 6],
   redEnabled: false,
   redGap: "100-200",
   redChannels: { world: true, cross: true, guild: true },
@@ -367,7 +388,6 @@ const trainingError = ref("");
 const page = ref<"home" | "features">("home");
 const isAndroid = typeof (window as unknown as { __bailianAndroid?: unknown }).__bailianAndroid !== "undefined";
 const busy = ref(false);
-const compatMode = ref(false);
 const errorText = ref("");
 const reviveError = ref("");
 const toolsError = ref("");
@@ -415,22 +435,6 @@ const reviveTone = computed(() => {
   return revive.value.available ? "idle" : "idle";
 });
 
-function loadCompatMode(): void {
-  try {
-    compatMode.value = localStorage.getItem("bailian_compat_mode") === "1";
-  } catch (_) {
-    compatMode.value = false;
-  }
-}
-
-function saveCompatMode(): void {
-  try {
-    localStorage.setItem("bailian_compat_mode", compatMode.value ? "1" : "0");
-  } catch (_) {
-    /* ignore */
-  }
-}
-
 function loadSavedConfig(): void {
   try {
     const raw = localStorage.getItem(CONFIG_KEY);
@@ -463,6 +467,7 @@ function loadSavedTools(): void {
     const saved = JSON.parse(raw) as Partial<ToolsConfig>;
     toolsConfig.fogEnabled = Boolean(saved.fogEnabled);
     toolsConfig.clickTpEnabled = Boolean(saved.clickTpEnabled);
+    toolsConfig.dodgeSkillEnabled = Boolean(saved.dodgeSkillEnabled);
   } catch (_) {
     /* ignore */
   }
@@ -489,6 +494,12 @@ function loadSavedFeatures(): void {
       const savedMs = Number(saved.autoDismantleIntervalMs);
       featuresConfig.autoDismantleIntervalMs = AUTO_INTERVAL_PRESETS.some((item) => item.ms === savedMs) ? savedMs : 400;
     }
+    if (Array.isArray(saved.autoDismantlePositions)) {
+      const valid = saved.autoDismantlePositions
+        .map((value) => Math.round(Number(value)))
+        .filter((value) => Number.isFinite(value) && value >= 1 && value <= 8);
+      featuresConfig.autoDismantlePositions = Array.from(new Set(valid)).sort((a, b) => a - b);
+    }
     if (saved.redGap && RED_GAPS.includes(saved.redGap)) featuresConfig.redGap = saved.redGap;
     if (saved.redChannels) {
       featuresConfig.redChannels.world = saved.redChannels.world !== false;
@@ -508,6 +519,7 @@ function saveFeatures(): void {
       autoDismantleMaxLevel: featuresConfig.autoDismantleMaxLevel,
       autoDismantleMaxQuality: featuresConfig.autoDismantleMaxQuality,
       autoDismantleIntervalMs: featuresConfig.autoDismantleIntervalMs,
+      autoDismantlePositions: featuresConfig.autoDismantlePositions,
       redGap: featuresConfig.redGap,
       redChannels: featuresConfig.redChannels,
     }));
@@ -741,7 +753,7 @@ async function refresh(): Promise<void> {
     if (!revive.value.enabled) {
       await invoke("set_revive_config", { config: { ...reviveConfig } });
     }
-    if (!tools.value.fog.enabled && !tools.value.clickTp.enabled) {
+    if (!tools.value.fog.enabled && !tools.value.clickTp.enabled && !tools.value.dodge.enabled) {
       await invoke("set_tools_config", { config: { ...toolsConfig } });
     }
     if (
@@ -778,6 +790,11 @@ async function toggleFog(): Promise<void> {
 
 async function toggleClickTp(): Promise<void> {
   toolsConfig.clickTpEnabled = !tools.value.clickTp.enabled;
+  await applyToolsConfig();
+}
+
+async function toggleDodge(): Promise<void> {
+  toolsConfig.dodgeSkillEnabled = !tools.value.dodge.enabled;
   await applyToolsConfig();
 }
 
@@ -864,6 +881,7 @@ async function stopAll(): Promise<void> {
   reviveConfig.enabled = false;
   toolsConfig.fogEnabled = false;
   toolsConfig.clickTpEnabled = false;
+  toolsConfig.dodgeSkillEnabled = false;
   featuresConfig.mobEnabled = false;
   featuresConfig.bossEnabled = false;
   featuresConfig.chestEnabled = false;
@@ -907,9 +925,7 @@ async function openGame(): Promise<void> {
   busy.value = true;
   errorText.value = "";
   try {
-    status.value = isAndroid
-      ? await invoke<LoginStatus>("open_game_window")
-      : await invoke<LoginStatus>("open_game_window", { compat: compatMode.value });
+    status.value = await invoke<LoginStatus>("open_game_window");
   } catch (error) {
     errorText.value = String(error);
     await refresh();
@@ -979,7 +995,6 @@ function onTimingChange(): void {
 }
 
 onMounted(async () => {
-  loadCompatMode();
   loadSavedConfig();
   loadSavedTools();
   loadSavedFeatures();
@@ -996,6 +1011,7 @@ onMounted(async () => {
     tools.value = event.payload;
     toolsConfig.fogEnabled = event.payload.fog.enabled;
     toolsConfig.clickTpEnabled = event.payload.clickTp.enabled;
+    toolsConfig.dodgeSkillEnabled = event.payload.dodge.enabled;
   });
   unlistenFeatures = await listen<FeaturesStatus>("features-state", (event) => {
     features.value = event.payload;
@@ -1051,7 +1067,7 @@ onUnmounted(() => {
       <button class="tab" :class="{ active: page === 'features' }" @click="page = 'features'">功能模块</button>
     </nav>
 
-    <div class="stop-all-row">
+    <div v-if="page === 'features'" class="stop-all-row">
       <button class="stop-all-btn" :disabled="busy" @click="stopAll">全部关闭所有功能</button>
     </div>
 
@@ -1079,11 +1095,6 @@ onUnmounted(() => {
       </dl>
 
       <p v-if="errorText" class="error">{{ errorText }}</p>
-
-      <label v-if="!isAndroid" class="compat-row">
-        <input v-model="compatMode" type="checkbox" @change="saveCompatMode" />
-        <span>兼容模式（页面崩溃/打不开时勾选，关闭显卡加速，关闭游戏窗口后重新打开生效）</span>
-      </label>
 
       <div class="actions">
         <button class="primary" :disabled="busy" @click="openGame">
@@ -1169,13 +1180,26 @@ onUnmounted(() => {
         </select>
       </div>
 
+      <div class="channels auto-dis-positions">
+        <span>分解部位</span>
+        <label v-for="item in POSITION_OPTIONS" :key="item.value">
+          <input
+            v-model="featuresConfig.autoDismantlePositions"
+            type="checkbox"
+            :value="item.value"
+            @change="applyFeaturesConfig"
+          />
+          {{ item.label }}
+        </label>
+      </div>
+
       <div class="actions">
         <button class="primary" :disabled="!status.gameOpen || busy || features.autoDismantle.busy" @click="toggleAutoDismantle">
           {{ features.autoDismantle.enabled ? "关闭自动分解" : "开启自动分解" }}
         </button>
       </div>
 
-      <p class="hint">开启后每 {{ autoIntervalLabel }} 检查背包，发现符合条件的一批立即用游戏一键分解接口清掉并继续扫描：{{ featuresConfig.autoDismantleMaxLevel }} 级及以下、{{ QUALITY_OPTIONS.find((item) => item.value === Number(featuresConfig.autoDismantleMaxQuality))?.label || "传说（橙）及以下" }}、全部部位（已穿戴/锁定装备不会动）。</p>
+      <p class="hint">开启后每 {{ autoIntervalLabel }} 检查背包，发现符合条件的一批立即用游戏一键分解接口清掉并继续扫描：{{ featuresConfig.autoDismantleMaxLevel }} 级及以下、{{ QUALITY_OPTIONS.find((item) => item.value === Number(featuresConfig.autoDismantleMaxQuality))?.label || "传说（橙）及以下" }}、仅限上面勾选的部位（已穿戴/锁定装备不会动；手环、护符默认不勾选）。</p>
       <p class="hint">{{ features.autoDismantle.action }}</p>
       <p v-if="features.autoDismantle.error" class="error">{{ features.autoDismantle.error }}</p>
       <p v-if="featuresError" class="error">{{ featuresError }}</p>
@@ -1457,7 +1481,7 @@ onUnmounted(() => {
 
     <section v-if="page === 'features'" class="card">
       <div class="status-head">
-        <span class="dot" :class="tools.fog.enabled || tools.clickTp.enabled ? 'ok' : 'idle'"></span>
+        <span class="dot" :class="tools.fog.enabled || tools.clickTp.enabled || tools.dodge.enabled ? 'ok' : 'idle'"></span>
         <span class="phase">辅助工具</span>
       </div>
 
@@ -1468,6 +1492,10 @@ onUnmounted(() => {
         <label class="switch">
           <input type="checkbox" :checked="tools.clickTp.enabled" :disabled="!status.gameOpen || busy" @change="toggleClickTp" />
           <span>鼠标瞬移</span>
+        </label>
+        <label class="switch">
+          <input type="checkbox" :checked="tools.dodge.enabled" :disabled="!status.gameOpen || busy" @change="toggleDodge" />
+          <span>瞬移躲BOSS技能</span>
         </label>
       </div>
 
@@ -1743,22 +1771,6 @@ select:disabled {
 
 .stop-all-btn:hover {
   background: #b91c1c;
-}
-
-.compat-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  margin-top: 12px;
-  font-size: 12px;
-  line-height: 1.5;
-  color: #475569;
-}
-
-.compat-row input {
-  flex: none;
-  width: auto;
-  margin-top: 2px;
 }
 
 button {

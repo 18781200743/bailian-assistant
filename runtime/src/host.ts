@@ -49,6 +49,13 @@ export interface ToolsPayload {
     count: number;
     last: { x: number; y: number } | null;
   };
+  dodge: {
+    enabled: boolean;
+    reason: string;
+    error: string;
+    count: number;
+    last: { x: number; y: number } | null;
+  };
 }
 
 export interface FeaturesPayload {

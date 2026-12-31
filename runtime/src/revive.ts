@@ -217,6 +217,10 @@ function teamLeaderSpot(): Point | null {
   return { x: Number(unit[xKey]) || 0, y: Number(unit[yKey]) || 0 };
 }
 
+function reviveBusy(): boolean {
+  return Boolean(box.busy);
+}
+
 function deadHeroCount(): number {
   const mapCfg = mapConfig();
   const world = w[mapCfg.holder];
@@ -1767,6 +1771,8 @@ export {
   mapConfig,
   fastEnterMap,
   fastTransitionWhile,
+  deadHeroCount,
+  reviveBusy,
 };
 
 bootstrap();

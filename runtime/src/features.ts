@@ -21,6 +21,7 @@ interface FeatureConfig {
   autoDismantleMaxLevel: number;
   autoDismantleMaxQuality: number;
   autoDismantleIntervalMs: number;
+  autoDismantlePositions: number[];
   redEnabled: boolean;
   redGap: string;
   redChannels: { world: boolean; cross: boolean; guild: boolean };
@@ -36,6 +37,7 @@ const cfg: FeatureConfig = {
   autoDismantleMaxLevel: 105,
   autoDismantleMaxQuality: 5,
   autoDismantleIntervalMs: 400,
+  autoDismantlePositions: [1, 2, 3, 4, 5, 6],
   redEnabled: false,
   redGap: "100-200",
   redChannels: { world: true, cross: true, guild: true },
@@ -1225,6 +1227,7 @@ const autoDis = {
   maxLevel: 105,
   maxQuality: 5,
   intervalMs: 400,
+  positions: [1, 2, 3, 4, 5, 6] as number[],
   busy: false,
   applied: false,
   action: "已关闭",
@@ -1307,6 +1310,12 @@ async function scanAutoDismantle(): Promise<void> {
         : "等待背包数据加载…";
       return;
     }
+    if (!autoDis.positions.length) {
+      autoDis.applied = false;
+      autoDis.error = "请先勾选要分解的装备部位";
+      autoDis.action = "未选择分解部位";
+      return;
+    }
     const qualities: number[] = [];
     for (let q = 0; q <= 60; q += 1) qualities.push(q);
     let list: any[] = [];
@@ -1319,7 +1328,9 @@ async function scanAutoDismantle(): Promise<void> {
       if (!item) continue;
       const q = Number(readEquipField(item, t.quality));
       const lv = Number(readEquipField(item, t.level));
-      if (!Number.isFinite(q) || !Number.isFinite(lv)) continue;
+      const pos = Number(readEquipField(item, t.position));
+      if (!Number.isFinite(q) || !Number.isFinite(lv) || !Number.isFinite(pos)) continue;
+      if (autoDis.positions.indexOf(pos) < 0) continue;
       if (q > autoDis.maxQuality || lv > autoDis.maxLevel) continue;
       let id: any = null;
       try {
@@ -1333,7 +1344,7 @@ async function scanAutoDismantle(): Promise<void> {
     if (!ids.length) {
       autoDis.applied = true;
       autoDis.error = "";
-      autoDis.action = `监控中：没有符合条件（≤${autoDis.maxLevel}级、≤${autoDis.maxQuality}品质）的装备`;
+      autoDis.action = `监控中：没有符合条件（≤${autoDis.maxLevel}级、≤${autoDis.maxQuality}品质、选中部位）的装备`;
       return;
     }
     autoDis.action = `发现 ${ids.length} 件低品质装备，正在自动分解…`;
@@ -1393,11 +1404,25 @@ function configureAutoDismantle(raw: any): void {
   if (!Number.isFinite(intervalMs)) intervalMs = 400;
   intervalMs = Math.max(100, Math.min(60000, Math.round(intervalMs)));
   const intervalChanged = intervalMs !== autoDis.intervalMs;
+  const rawPositions = Array.isArray(raw.autoDismantlePositions) ? raw.autoDismantlePositions : [1, 2, 3, 4, 5, 6];
+  const positions: number[] = [];
+  for (let i = 0; i < rawPositions.length; i += 1) {
+    const p = Math.round(Number(rawPositions[i]));
+    if (Number.isFinite(p) && p >= 1 && p <= 8 && positions.indexOf(p) < 0) positions.push(p);
+  }
+  positions.sort((a, b) => a - b);
+  const positionsChanged =
+    positions.length !== autoDis.positions.length || positions.some((p, i) => p !== autoDis.positions[i]);
   const changed =
-    enabled !== autoDis.enabled || maxLevel !== autoDis.maxLevel || maxQuality !== autoDis.maxQuality || intervalChanged;
+    enabled !== autoDis.enabled ||
+    maxLevel !== autoDis.maxLevel ||
+    maxQuality !== autoDis.maxQuality ||
+    intervalChanged ||
+    positionsChanged;
   autoDis.maxLevel = maxLevel;
   autoDis.maxQuality = maxQuality;
   autoDis.intervalMs = intervalMs;
+  autoDis.positions = positions;
   if (!enabled) {
     autoDis.token += 1;
     autoDis.enabled = false;

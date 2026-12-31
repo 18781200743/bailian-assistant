@@ -245,6 +245,7 @@ impl Default for RevivePayload {
 struct ToolsConfig {
     fog_enabled: bool,
     click_tp_enabled: bool,
+    dodge_skill_enabled: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -272,11 +273,22 @@ struct ClickTpStatus {
     last: Option<PointXY>,
 }
 
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct DodgeStatus {
+    enabled: bool,
+    reason: String,
+    error: String,
+    count: u64,
+    last: Option<PointXY>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct ToolsPayload {
     fog: FogStatus,
     click_tp: ClickTpStatus,
+    dodge: DodgeStatus,
 }
 
 impl Default for ToolsPayload {
@@ -290,6 +302,13 @@ impl Default for ToolsPayload {
             click_tp: ClickTpStatus {
                 enabled: false,
                 reason: "鼠标瞬移已关闭".to_string(),
+                error: String::new(),
+                count: 0,
+                last: None,
+            },
+            dodge: DodgeStatus {
+                enabled: false,
+                reason: "瞬移躲技能已关闭".to_string(),
                 error: String::new(),
                 count: 0,
                 last: None,
@@ -328,6 +347,7 @@ struct FeaturesConfig {
     auto_dismantle_max_level: f64,
     auto_dismantle_max_quality: f64,
     auto_dismantle_interval_ms: f64,
+    auto_dismantle_positions: Vec<u32>,
     red_enabled: bool,
     red_gap: String,
     red_channels: RedChannels,
@@ -345,6 +365,7 @@ impl Default for FeaturesConfig {
             auto_dismantle_max_level: 105.0,
             auto_dismantle_max_quality: 5.0,
             auto_dismantle_interval_ms: 400.0,
+            auto_dismantle_positions: vec![1, 2, 3, 4, 5, 6],
             red_enabled: false,
             red_gap: "100-200".to_string(),
             red_channels: RedChannels::default(),
@@ -850,6 +871,13 @@ fn sanitize_tools(mut payload: ToolsPayload) -> ToolsPayload {
             payload.click_tp.last = None;
         }
     }
+    payload.dodge.reason = cap_text(&payload.dodge.reason, 200);
+    payload.dodge.error = cap_text(&payload.dodge.error, 200);
+    if let Some(last) = &payload.dodge.last {
+        if !last.x.is_finite() || !last.y.is_finite() {
+            payload.dodge.last = None;
+        }
+    }
     payload
 }
 
@@ -1105,12 +1133,15 @@ fn set_tools_config(
         };
         let prev_fog = data.tools.fog.enabled;
         let prev_tp = data.tools.click_tp.enabled;
+        let prev_dodge = data.tools.dodge.enabled;
         data.tools_config = ToolsConfig {
             fog_enabled: config.fog_enabled,
             click_tp_enabled: config.click_tp_enabled,
+            dodge_skill_enabled: config.dodge_skill_enabled,
         };
         data.tools.fog.enabled = data.tools_config.fog_enabled;
         data.tools.click_tp.enabled = data.tools_config.click_tp_enabled;
+        data.tools.dodge.enabled = data.tools_config.dodge_skill_enabled;
         if data.tools_config.fog_enabled && !prev_fog {
             data.tools.fog.reason = "正在开启…".to_string();
         } else if !data.tools_config.fog_enabled {
@@ -1122,6 +1153,13 @@ fn set_tools_config(
         } else if !data.tools_config.click_tp_enabled {
             data.tools.click_tp.reason = "鼠标瞬移已关闭".to_string();
             data.tools.click_tp.error.clear();
+        }
+        if data.tools_config.dodge_skill_enabled && !prev_dodge {
+            data.tools.dodge.reason = "正在开启…".to_string();
+            data.tools.dodge.error.clear();
+        } else if !data.tools_config.dodge_skill_enabled {
+            data.tools.dodge.reason = "瞬移躲技能已关闭".to_string();
+            data.tools.dodge.error.clear();
         }
         data.tools.clone()
     };
@@ -1192,6 +1230,16 @@ fn set_features_config(
             auto_dismantle_max_level: config.auto_dismantle_max_level.clamp(0.0, 999.0),
             auto_dismantle_max_quality: config.auto_dismantle_max_quality.clamp(1.0, 9.0),
             auto_dismantle_interval_ms: config.auto_dismantle_interval_ms.clamp(100.0, 60000.0),
+            auto_dismantle_positions: {
+                let mut positions: Vec<u32> = config
+                    .auto_dismantle_positions
+                    .into_iter()
+                    .filter(|p| (1..=8).contains(p))
+                    .collect();
+                positions.sort_unstable();
+                positions.dedup();
+                positions
+            },
             red_enabled: config.red_enabled,
             red_gap: if matches!(config.red_gap.as_str(), "1-10" | "10-50" | "50-100" | "100-200") {
                 config.red_gap.clone()
@@ -2100,6 +2148,11 @@ async fn open_game_window(
         );
         if GAME_COMPAT_MODE.load(std::sync::atomic::Ordering::SeqCst) {
             args.push_str(" --disable-gpu --disable-gpu-compositing");
+        }
+        // 仅调试构建：开放 WebView2 调试端口，方便后台诊断游戏页面运行时状态
+        #[cfg(debug_assertions)]
+        {
+            args.push_str(" --remote-debugging-port=9223 --remote-allow-origins=*");
         }
         builder = builder.additional_browser_args(&args);
         if let Some(profile) = game_profile_dir(&app) {

@@ -3255,7 +3255,65 @@
         "filterQualities": "HUIX",
         "dismantle": "UMHO",
         "quality": "SYGN",
-        "level": "PUZH"
+        "level": "PUZH",
+        "position": "HMEF"
+      },
+      "dodgeSkill": {
+        "note": "瞬移躲BOSS技能：读取 ECS 预警组件 MWJC 的施法归属/坐标/方向，结合 HBYY 技能归属与 QJNE 技能效果配置、FHFG 形状解析，只对敌方首领技能触发",
+        "modules": {
+          "warning": "MWJC",
+          "skill": "HBYY"
+        },
+        "warning": {
+          "skill": "UAJE",
+          "x": "UPRX",
+          "y": "RURQ",
+          "dirX": "QYTA",
+          "dirY": "KERK"
+        },
+        "skill": {
+          "owner": "QPCV",
+          "flags": "DMCN",
+          "skillId": "ZUNJ"
+        },
+        "core": {
+          "query": "BPAA",
+          "data": "HGSQ",
+          "has": "HXTG",
+          "read": "IICF",
+          "manager": "JDKI",
+          "skills": "ILDK",
+          "services": "JSCV",
+          "mapService": "GYMP"
+        },
+        "skills": {
+          "effectsOf": "RBWG",
+          "effectConfig": "TJZE",
+          "skillConfig": "XCNK"
+        },
+        "parser": {
+          "accessor": "XMIA",
+          "method": "LFSV"
+        },
+        "parsed": {
+          "radius": "MRII",
+          "length": "PSCS",
+          "width": "MYFO",
+          "angleDeg": "DKXS",
+          "rx": "XFVU",
+          "ry": "FYVH"
+        },
+        "effect": {
+          "shapeConfig": "OEXF",
+          "shapeType": "VVRH"
+        },
+        "cooldown": {
+          "field": "NFIM",
+          "ms": "SQLG"
+        },
+        "unit": {
+          "id": "DDEX"
+        }
       },
       "translatedFrom": "65117",
       "clearStuck": {
