@@ -1973,16 +1973,17 @@ async fn open_game_window(
         };
     }
 
-    let init_script = build_init_script();
     let page_app = app.clone();
     let title_app = app.clone();
+    // 不再在文档创建前注入 200KB+ 的初始化脚本：部分 Win10 的 WebView2 会在
+    // AddScriptToExecuteOnDocumentCreated 阶段让渲染进程崩溃（STATUS_ACCESS_VIOLATION）。
+    // 改为页面加载完成后由 on_page_load / 轮询兜底注入（和旧脚本一致）。
     let mut builder = WebviewWindowBuilder::new(&app, GAME_LABEL, WebviewUrl::External(url))
         .title(GAME_TITLE)
         .inner_size(390.0, 844.0)
         .min_inner_size(300.0, 480.0)
         .resizable(true)
         .user_agent(MOBILE_UA)
-        .initialization_script(init_script)
         .on_document_title_changed(move |window, title| {
             if window.label() == GAME_LABEL {
                 accept_title_state(&title_app, &title);
