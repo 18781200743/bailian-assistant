@@ -327,6 +327,7 @@ struct FeaturesConfig {
     auto_dismantle_enabled: bool,
     auto_dismantle_max_level: f64,
     auto_dismantle_max_quality: f64,
+    auto_dismantle_interval_ms: f64,
     red_enabled: bool,
     red_gap: String,
     red_channels: RedChannels,
@@ -343,6 +344,7 @@ impl Default for FeaturesConfig {
             auto_dismantle_enabled: false,
             auto_dismantle_max_level: 105.0,
             auto_dismantle_max_quality: 5.0,
+            auto_dismantle_interval_ms: 400.0,
             red_enabled: false,
             red_gap: "100-200".to_string(),
             red_channels: RedChannels::default(),
@@ -1189,6 +1191,7 @@ fn set_features_config(
             auto_dismantle_enabled: config.auto_dismantle_enabled,
             auto_dismantle_max_level: config.auto_dismantle_max_level.clamp(0.0, 999.0),
             auto_dismantle_max_quality: config.auto_dismantle_max_quality.clamp(1.0, 9.0),
+            auto_dismantle_interval_ms: config.auto_dismantle_interval_ms.clamp(100.0, 60000.0),
             red_enabled: config.red_enabled,
             red_gap: if matches!(config.red_gap.as_str(), "1-10" | "10-50" | "50-100" | "100-200") {
                 config.red_gap.clone()

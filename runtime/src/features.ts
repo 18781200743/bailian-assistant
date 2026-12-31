@@ -20,6 +20,7 @@ interface FeatureConfig {
   autoDismantleEnabled: boolean;
   autoDismantleMaxLevel: number;
   autoDismantleMaxQuality: number;
+  autoDismantleIntervalMs: number;
   redEnabled: boolean;
   redGap: string;
   redChannels: { world: boolean; cross: boolean; guild: boolean };
@@ -34,6 +35,7 @@ const cfg: FeatureConfig = {
   autoDismantleEnabled: false,
   autoDismantleMaxLevel: 105,
   autoDismantleMaxQuality: 5,
+  autoDismantleIntervalMs: 400,
   redEnabled: false,
   redGap: "100-200",
   redChannels: { world: true, cross: true, guild: true },
@@ -1222,6 +1224,7 @@ const autoDis = {
   enabled: false,
   maxLevel: 105,
   maxQuality: 5,
+  intervalMs: 400,
   busy: false,
   applied: false,
   action: "已关闭",
@@ -1386,9 +1389,15 @@ function configureAutoDismantle(raw: any): void {
   let maxQuality = Number(raw.autoDismantleMaxQuality);
   if (!Number.isFinite(maxQuality)) maxQuality = 5;
   maxQuality = Math.max(1, Math.min(9, Math.round(maxQuality)));
-  const changed = enabled !== autoDis.enabled || maxLevel !== autoDis.maxLevel || maxQuality !== autoDis.maxQuality;
+  let intervalMs = Number(raw.autoDismantleIntervalMs);
+  if (!Number.isFinite(intervalMs)) intervalMs = 400;
+  intervalMs = Math.max(100, Math.min(60000, Math.round(intervalMs)));
+  const intervalChanged = intervalMs !== autoDis.intervalMs;
+  const changed =
+    enabled !== autoDis.enabled || maxLevel !== autoDis.maxLevel || maxQuality !== autoDis.maxQuality || intervalChanged;
   autoDis.maxLevel = maxLevel;
   autoDis.maxQuality = maxQuality;
+  autoDis.intervalMs = intervalMs;
   if (!enabled) {
     autoDis.token += 1;
     autoDis.enabled = false;
@@ -1405,10 +1414,11 @@ function configureAutoDismantle(raw: any): void {
     autoDis.error = "";
     autoDis.action = "监控中：自动分解装备";
   }
+  if (intervalChanged) stopAutoDisTimer();
   if (!autoDis.timer) {
     autoDis.timer = window.setInterval(() => {
       if (autoDis.enabled) void scanAutoDismantle();
-    }, 400);
+    }, autoDis.intervalMs);
   }
   if (changed) void scanAutoDismantle();
 }

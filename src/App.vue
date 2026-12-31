@@ -93,6 +93,7 @@ interface FeaturesConfig {
   autoDismantleEnabled: boolean;
   autoDismantleMaxLevel: number;
   autoDismantleMaxQuality: number;
+  autoDismantleIntervalMs: number;
   redEnabled: boolean;
   redGap: string;
   redChannels: { world: boolean; cross: boolean; guild: boolean };
@@ -111,6 +112,14 @@ const QUALITY_OPTIONS = [
   { value: 4, label: "史诗（紫）及以下" },
   { value: 5, label: "传说（橙）及以下" },
   { value: 6, label: "神话（红）及以下" },
+];
+const AUTO_INTERVAL_PRESETS = [
+  { ms: 200, label: "0.2 秒（极速）" },
+  { ms: 400, label: "0.4 秒（快速，默认）" },
+  { ms: 800, label: "0.8 秒（正常）" },
+  { ms: 1500, label: "1.5 秒（省资源）" },
+  { ms: 3000, label: "3 秒（慢速）" },
+  { ms: 5000, label: "5 秒（很慢）" },
 ];
 
 interface TrainingStatus {
@@ -275,11 +284,20 @@ const featuresConfig = reactive<FeaturesConfig>({
   autoDismantleEnabled: false,
   autoDismantleMaxLevel: 105,
   autoDismantleMaxQuality: 5,
+  autoDismantleIntervalMs: 400,
   redEnabled: false,
   redGap: "100-200",
   redChannels: { world: true, cross: true, guild: true },
 });
 const featuresError = ref("");
+const autoIntervalPreset = computed(() => {
+  const ms = Number(featuresConfig.autoDismantleIntervalMs) || 400;
+  return AUTO_INTERVAL_PRESETS.some((item) => item.ms === ms) ? ms : 400;
+});
+const autoIntervalLabel = computed(() => {
+  const hit = AUTO_INTERVAL_PRESETS.find((item) => item.ms === autoIntervalPreset.value);
+  return hit ? hit.label.replace(/（.*）$/, "") : "0.4 秒";
+});
 const gacha = ref<GachaStatus>({
   ready: false,
   stateReason: "请先打开酒馆/招募界面",
@@ -467,6 +485,10 @@ function loadSavedFeatures(): void {
     if (Number.isFinite(saved.bossSeconds)) featuresConfig.bossSeconds = Number(saved.bossSeconds);
     if (Number.isFinite(saved.autoDismantleMaxLevel)) featuresConfig.autoDismantleMaxLevel = Number(saved.autoDismantleMaxLevel);
     if (Number.isFinite(saved.autoDismantleMaxQuality)) featuresConfig.autoDismantleMaxQuality = Number(saved.autoDismantleMaxQuality);
+    if (Number.isFinite(saved.autoDismantleIntervalMs)) {
+      const savedMs = Number(saved.autoDismantleIntervalMs);
+      featuresConfig.autoDismantleIntervalMs = AUTO_INTERVAL_PRESETS.some((item) => item.ms === savedMs) ? savedMs : 400;
+    }
     if (saved.redGap && RED_GAPS.includes(saved.redGap)) featuresConfig.redGap = saved.redGap;
     if (saved.redChannels) {
       featuresConfig.redChannels.world = saved.redChannels.world !== false;
@@ -485,6 +507,7 @@ function saveFeatures(): void {
       bossSeconds: featuresConfig.bossSeconds,
       autoDismantleMaxLevel: featuresConfig.autoDismantleMaxLevel,
       autoDismantleMaxQuality: featuresConfig.autoDismantleMaxQuality,
+      autoDismantleIntervalMs: featuresConfig.autoDismantleIntervalMs,
       redGap: featuresConfig.redGap,
       redChannels: featuresConfig.redChannels,
     }));
@@ -808,6 +831,17 @@ function onAutoDismantleChange(): void {
     9,
     Math.max(1, Math.round(Number(featuresConfig.autoDismantleMaxQuality) || 5)),
   );
+  featuresConfig.autoDismantleIntervalMs = Math.min(
+    60000,
+    Math.max(100, Math.round(Number(featuresConfig.autoDismantleIntervalMs) || 400)),
+  );
+  void applyFeaturesConfig();
+}
+
+function onAutoIntervalPresetChange(event: Event): void {
+  const ms = Number((event.target as HTMLSelectElement).value);
+  if (!Number.isFinite(ms) || ms <= 0) return;
+  featuresConfig.autoDismantleIntervalMs = ms;
   void applyFeaturesConfig();
 }
 
@@ -820,6 +854,52 @@ function onFeatureTimeChange(): void {
   featuresConfig.mobSeconds = Math.min(600, Math.max(1, Math.round(Number(featuresConfig.mobSeconds) || 1)));
   featuresConfig.bossSeconds = Math.min(600, Math.max(1, Math.round(Number(featuresConfig.bossSeconds) || 3)));
   void applyFeaturesConfig();
+}
+
+async function stopAll(): Promise<void> {
+  if (busy.value) return;
+  busy.value = true;
+  errorText.value = "";
+  const errors: string[] = [];
+  reviveConfig.enabled = false;
+  toolsConfig.fogEnabled = false;
+  toolsConfig.clickTpEnabled = false;
+  featuresConfig.mobEnabled = false;
+  featuresConfig.bossEnabled = false;
+  featuresConfig.chestEnabled = false;
+  featuresConfig.autoDismantleEnabled = false;
+  featuresConfig.redEnabled = false;
+  trainingConfig.enabled = false;
+  saveConfig();
+  saveTools();
+  saveFeatures();
+  const push = (label: string, task: Promise<unknown>) =>
+    task.catch((error) => {
+      errors.push(`${label}：${String(error)}`);
+    });
+  await Promise.all([
+    push("复活", invoke<ReviveStatus>("set_revive_config", { config: { ...reviveConfig } }).then((v) => { revive.value = v; })),
+    push("辅助工具", invoke<ToolsStatus>("set_tools_config", { config: { ...toolsConfig } }).then((v) => { tools.value = v; })),
+    push(
+      "功能模块",
+      invoke<FeaturesStatus>("set_features_config", {
+        config: { ...featuresConfig, redChannels: { ...featuresConfig.redChannels } },
+      }).then((v) => {
+        features.value = v;
+      }),
+    ),
+    push("抽卡", invoke("gacha_stop")),
+    push("极速快乐", invoke("fastfarm_stop")),
+    push(
+      "训练营",
+      invoke<TrainingStatus>("set_training_config", { config: { ...trainingConfig } }).then((v) => {
+        training.value = v;
+      }),
+    ),
+  ]);
+  await refresh();
+  if (errors.length) errorText.value = errors.join("；");
+  busy.value = false;
 }
 
 async function openGame(): Promise<void> {
@@ -971,6 +1051,10 @@ onUnmounted(() => {
       <button class="tab" :class="{ active: page === 'features' }" @click="page = 'features'">功能模块</button>
     </nav>
 
+    <div class="stop-all-row">
+      <button class="stop-all-btn" :disabled="busy" @click="stopAll">全部关闭所有功能</button>
+    </div>
+
     <div v-if="isAndroid && status.gameOpen" class="return-bar">
       <button class="primary" :disabled="busy" @click="openGame">返回游戏（脚本继续运行）</button>
     </div>
@@ -1078,13 +1162,20 @@ onUnmounted(() => {
         </select>
       </div>
 
+      <div class="row">
+        <label for="auto-dis-interval">检查间隔</label>
+        <select id="auto-dis-interval" :value="autoIntervalPreset" @change="onAutoIntervalPresetChange">
+          <option v-for="item in AUTO_INTERVAL_PRESETS" :key="item.ms" :value="item.ms">{{ item.label }}</option>
+        </select>
+      </div>
+
       <div class="actions">
         <button class="primary" :disabled="!status.gameOpen || busy || features.autoDismantle.busy" @click="toggleAutoDismantle">
           {{ features.autoDismantle.enabled ? "关闭自动分解" : "开启自动分解" }}
         </button>
       </div>
 
-      <p class="hint">开启后每 0.4 秒检查背包，发现符合条件的一批立即用游戏一键分解接口清掉并继续扫描：{{ featuresConfig.autoDismantleMaxLevel }} 级及以下、{{ QUALITY_OPTIONS.find((item) => item.value === Number(featuresConfig.autoDismantleMaxQuality))?.label || "传说（橙）及以下" }}、全部部位（已穿戴/锁定装备不会动）。</p>
+      <p class="hint">开启后每 {{ autoIntervalLabel }} 检查背包，发现符合条件的一批立即用游戏一键分解接口清掉并继续扫描：{{ featuresConfig.autoDismantleMaxLevel }} 级及以下、{{ QUALITY_OPTIONS.find((item) => item.value === Number(featuresConfig.autoDismantleMaxQuality))?.label || "传说（橙）及以下" }}、全部部位（已穿戴/锁定装备不会动）。</p>
       <p class="hint">{{ features.autoDismantle.action }}</p>
       <p v-if="features.autoDismantle.error" class="error">{{ features.autoDismantle.error }}</p>
       <p v-if="featuresError" class="error">{{ featuresError }}</p>
@@ -1637,6 +1728,21 @@ select:disabled {
   display: flex;
   gap: 10px;
   margin-top: 14px;
+}
+
+.stop-all-row {
+  display: flex;
+  margin: 0 0 12px;
+}
+
+.stop-all-btn {
+  flex: 1;
+  background: #dc2626;
+  color: #fff;
+}
+
+.stop-all-btn:hover {
+  background: #b91c1c;
 }
 
 .compat-row {
