@@ -6,7 +6,7 @@
 
 import { reportFastFarm, type FastFarmPayload } from "./host";
 import { detectBuild, msgOf } from "./util";
-import { currentMap, rn, mapConfig, teamLeaderSpot, teleportNoFx, dropLoading, fastTransitionWhile } from "./revive";
+import { currentMap, rn, mapConfig, teamLeaderSpot, teleportNoFx, dropLoading, fastEnterMap } from "./revive";
 import { suppressLanding } from "./revive";
 
 const w = window as unknown as Window & Record<string, any>;
@@ -98,6 +98,8 @@ function monsterProbe(name: string): { found: boolean; error: boolean; x: number
     units[mapCfg.each]((_i: number, unit: any) => {
       if (!unit) return false;
       if (typeof unit[u.monster] === "function" && unit[u.monster]() !== true) return false;
+      // 死怪仍留在单位列表里，不过滤会把尸体当活怪/重复计击杀
+      if (typeof unit[u.dead] === "function" && unit[u.dead]()) return false;
       const point = unit[u.point] || {};
       const label = String(point.name || "");
       if (!label) return false;
@@ -199,7 +201,8 @@ async function killMonster(name: string, timeout = 40): Promise<boolean> {
   const deadline = now() + Math.max(5, timeout) * 1000;
   let probe = monsterProbe(name);
   let seen = false;
-  for (let i = 0; i < 4; i += 1) {
+  // 瞬移过去后地图单位/怪物刷新可能有延迟，最多等 3 秒，别 0.6 秒就判没找到
+  for (let i = 0; i < 20; i += 1) {
     if (!state.running) return false;
     if (probe.found) {
       seen = true;
@@ -278,77 +281,23 @@ async function reloadMap(): Promise<boolean> {
       await waitStop(300);
       continue;
     }
-    const beforeCore = holder[mapCfg.core];
-    const beforeUnits = monsterObjectList();
-    let raw: any = null;
-    let restoreTransition: (() => void) | null = null;
     try {
-      raw = holder[mapCfg.enter](mapId);
-      // 重进地图期间把过场加载页压透明并加速动画，避免弹出地图加载界面
-      try {
-        restoreTransition = fastTransitionWhile(raw);
-      } catch (_) {
-        restoreTransition = null;
+      // 复用复活模块移植好的 fastEnterMap：XIPH 重建当前地图实例，处理
+      // Promise 返回 true 但 core 不换/加载标记不标准的情况，并顺手隐藏过场动画
+      const ok = await fastEnterMap(holder, mapCfg, mapId, 9000);
+      if (ok) {
+        // 等新一批怪刷出来，避免刚刷新还没单位就继续
+        for (let i = 0; i < 40 && state.running; i += 1) {
+          if (livingMonsterCount() > 0) break;
+          await waitStop(100);
+        }
+        if (state.running) return true;
+        return false;
       }
     } catch (_) {
-      await waitStop(250);
-      continue;
+      /* retry */
     }
-    let settled = false;
-    let result: boolean | null = null;
-    try {
-      if (raw && typeof raw.then === "function") {
-        raw.then(
-          (value: any) => {
-            result = value === true;
-            settled = true;
-          },
-          () => {
-            result = false;
-            settled = true;
-          },
-        );
-      }
-    } catch (_) {
-      /* ignore */
-    }
-    const t0 = now();
-    let sawLoading = false;
-    // 游戏有时重进后不换 core、也没置加载标记，但怪物单位已经换成新的一批：
-    // 轮询怪物对象是否换新 + core/加载标记，任意一个信号出现就算刷新成功。
-    while (state.running && now() - t0 < 6000) {
-      await waitStop(80);
-      let coreChanged = false;
-      try {
-        coreChanged = holder[mapCfg.core] !== beforeCore;
-      } catch (_) {
-        coreChanged = false;
-      }
-      if (coreChanged) {
-        if (restoreTransition) restoreTransition();
-        return true;
-      }
-      let loading = false;
-      try {
-        const cur = holder[mapCfg.state];
-        loading = Boolean(cur && cur[mapCfg.loading || "MAOP"]);
-      } catch (_) {
-        loading = false;
-      }
-      if (loading) sawLoading = true;
-      if (sawLoading && !loading && now() - t0 > 300) {
-        if (restoreTransition) restoreTransition();
-        return true;
-      }
-      const currentUnits = monsterObjectList();
-      if (currentUnits.length > 0 && currentUnits.some((unit) => beforeUnits.indexOf(unit) < 0)) {
-        if (restoreTransition) restoreTransition();
-        return true;
-      }
-      if (settled && result === false) break;
-    }
-    if (restoreTransition) restoreTransition();
-    await waitStop(200);
+    await waitStop(250);
   }
   return false;
 }
