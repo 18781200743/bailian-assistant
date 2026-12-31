@@ -88,6 +88,31 @@ fn game_profile_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
         None
     }
 }
+
+/// 清理 WebView2 的 GPU/着色器/代码缓存（保留 Cookie 和登录态）。
+/// 这些缓存损坏时会导致渲染进程 STATUS_ACCESS_VIOLATION 崩溃、页面显示“此页存在问题”。
+#[cfg(target_os = "windows")]
+fn clear_game_gpu_cache(profile: &std::path::Path) {
+    let root = profile.join("EBWebView");
+    let candidates = [
+        "Default/GPUCache",
+        "Default/GrShaderCache",
+        "Default/ShaderCache",
+        "Default/DawnGraphiteCache",
+        "Default/DawnWebGPUCache",
+        "Default/Code Cache",
+        "Default/Cache",
+        "GrShaderCache",
+        "ShaderCache",
+        "GraphiteDawnCache",
+    ];
+    for rel in candidates {
+        let path = root.join(rel);
+        if path.exists() {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
 const GAME_TITLE: &str = "百炼游戏";
 
 const GAME_URL: &str = "https://mprogram.boomegg.cn/box/game/wx77200645d1c7f35f/h5?appid=wx77200645d1c7f35f&game_platform=h5";
@@ -1326,6 +1351,9 @@ fn spawn_runtime_poller(app: AppHandle) {
     std::thread::spawn(move || {
         let mut last_inject_attempt: Option<Instant> = None;
         let mut configs_pushed = false;
+        let mut not_injected_since: Option<Instant> = None;
+        let mut auto_reloads: u32 = 0;
+        let mut last_auto_reload: Option<Instant> = None;
         loop {
             std::thread::sleep(Duration::from_millis(500));
             let Some(window) = app.get_webview_window(GAME_LABEL) else {
@@ -1377,6 +1405,8 @@ fn spawn_runtime_poller(app: AppHandle) {
             }
             let is_injected = injected.load(Ordering::SeqCst);
             if is_injected {
+                not_injected_since = None;
+                auto_reloads = 0;
                 if !configs_pushed {
                     push_revive_config(&app);
                     push_tools_config(&app);
@@ -1392,6 +1422,19 @@ fn spawn_runtime_poller(app: AppHandle) {
                 if due {
                     last_inject_attempt = Some(Instant::now());
                     install_runtime_fallback(&app);
+                }
+                // 渲染进程崩溃（STATUS_ACCESS_VIOLATION）时 WebView2 会停在错误页，
+                // 运行时一直注入不进去；自动重载页面恢复，最多尝试 3 次避免死循环。
+                let since = *not_injected_since.get_or_insert_with(Instant::now);
+                let can_reload = auto_reloads < 3
+                    && last_auto_reload
+                        .map(|at| at.elapsed() >= Duration::from_secs(15))
+                        .unwrap_or(true);
+                if since.elapsed() >= Duration::from_secs(15) && can_reload {
+                    auto_reloads += 1;
+                    last_auto_reload = Some(Instant::now());
+                    not_injected_since = Some(Instant::now());
+                    let _ = window.reload();
                 }
             }
         }
@@ -1974,6 +2017,7 @@ async fn open_game_window(
              --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,IntensiveWakeUpThrottling,CalculateNativeWinOcclusion",
         );
         if let Some(profile) = game_profile_dir(&app) {
+            clear_game_gpu_cache(&profile);
             builder = builder.data_directory(profile);
         }
     }
@@ -2008,6 +2052,25 @@ fn close_game_window(app: AppHandle) -> Result<(), String> {
         window.close().map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+/// 刷新游戏页面：WebView2 渲染进程崩溃（STATUS_ACCESS_VIOLATION）或页面卡住时重载。
+#[tauri::command]
+fn reload_game_window(app: AppHandle, state: State<'_, AppState>) -> Result<LoginStatus, String> {
+    let window = app
+        .get_webview_window(GAME_LABEL)
+        .ok_or_else(|| "游戏窗口还没打开".to_string())?;
+    {
+        let Ok(mut data) = state.data.lock() else {
+            return Err("登录状态不可用".to_string());
+        };
+        data.login.phase = "loading".to_string();
+        data.login.message = "正在刷新游戏页面…".to_string();
+    }
+    window.reload().map_err(|error| format!("刷新游戏页面失败：{error}"))?;
+    let snapshot = snapshot_login(&state);
+    emit_login(&app, &snapshot);
+    Ok(snapshot)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2090,6 +2153,7 @@ pub fn run() {
             report_login,
             open_game_window,
             close_game_window,
+            reload_game_window,
             get_revive_config,
             get_revive_state,
             set_revive_config,

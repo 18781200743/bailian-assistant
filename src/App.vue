@@ -778,6 +778,20 @@ async function closeGame(): Promise<void> {
   }
 }
 
+async function reloadGame(): Promise<void> {
+  if (busy.value) return;
+  busy.value = true;
+  errorText.value = "";
+  try {
+    status.value = await invoke<LoginStatus>("reload_game_window");
+  } catch (error) {
+    errorText.value = String(error);
+    await refresh();
+  } finally {
+    busy.value = false;
+  }
+}
+
 async function applyReviveConfig(): Promise<void> {
   reviveError.value = "";
   saveConfig();
@@ -910,6 +924,9 @@ onUnmounted(() => {
       <div class="actions">
         <button class="primary" :disabled="busy" @click="openGame">
           {{ status.gameOpen ? "返回游戏窗口" : "打开游戏窗口" }}
+        </button>
+        <button class="ghost" :disabled="busy || !status.gameOpen" @click="reloadGame">
+          刷新游戏页面
         </button>
         <button class="ghost" :disabled="busy || !status.gameOpen" @click="closeGame">
           关闭游戏窗口
