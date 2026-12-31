@@ -1084,7 +1084,7 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <p class="hint">开启后每 1.5 秒检查背包，通过游戏一键分解接口自动分解：{{ featuresConfig.autoDismantleMaxLevel }} 级及以下、{{ QUALITY_OPTIONS.find((item) => item.value === Number(featuresConfig.autoDismantleMaxQuality))?.label || "传说（橙）及以下" }}、全部部位（已穿戴/锁定装备不会动）。</p>
+      <p class="hint">开启后每 0.4 秒检查背包，发现符合条件的一批立即用游戏一键分解接口清掉并继续扫描：{{ featuresConfig.autoDismantleMaxLevel }} 级及以下、{{ QUALITY_OPTIONS.find((item) => item.value === Number(featuresConfig.autoDismantleMaxQuality))?.label || "传说（橙）及以下" }}、全部部位（已穿戴/锁定装备不会动）。</p>
       <p class="hint">{{ features.autoDismantle.action }}</p>
       <p v-if="features.autoDismantle.error" class="error">{{ features.autoDismantle.error }}</p>
       <p v-if="featuresError" class="error">{{ featuresError }}</p>

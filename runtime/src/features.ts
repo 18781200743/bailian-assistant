@@ -1356,6 +1356,10 @@ async function scanAutoDismantle(): Promise<void> {
       autoDis.applied = true;
       autoDis.error = "";
       autoDis.action = `已自动分解 ${removed} 件（累计 ${autoDis.count} 件）`;
+      // 连续掉落时立刻再扫一轮，避免一批没清完又进新装备
+      window.setTimeout(() => {
+        if (autoDis.enabled) void scanAutoDismantle();
+      }, 200);
     } else {
       autoDis.applied = false;
       autoDis.error = "游戏没有分解这些装备（可能已锁定或正在穿戴）";
@@ -1404,7 +1408,7 @@ function configureAutoDismantle(raw: any): void {
   if (!autoDis.timer) {
     autoDis.timer = window.setInterval(() => {
       if (autoDis.enabled) void scanAutoDismantle();
-    }, 1500);
+    }, 400);
   }
   if (changed) void scanAutoDismantle();
 }
