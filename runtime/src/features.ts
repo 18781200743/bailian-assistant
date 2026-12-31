@@ -1226,8 +1226,10 @@ const autoDis = {
   applied: false,
   action: "已关闭",
   error: "",
-  appliedSig: "",
+  count: 0,
+  timer: 0,
   token: 0,
+  fetchAt: 0,
 };
 
 function autoDismantleMapping() {
@@ -1243,98 +1245,132 @@ function autoDisHolder(t: any): any {
   return mod && mod[t.holder];
 }
 
-function autoDisAllowed(cfgObj: any, method: string): any[] {
+function readEquipField(item: any, key: string): any {
+  if (!item) return undefined;
   try {
-    if (cfgObj && typeof cfgObj[method] === "function") {
-      const list = cfgObj[method]();
-      if (Array.isArray(list)) return list.slice();
-    }
+    const v = item[key];
+    return typeof v === "function" ? v.call(item) : v;
   } catch (_) {
-    /* ignore */
+    return undefined;
   }
-  return [];
 }
 
-async function applyAutoDismantle(force = false): Promise<void> {
-  if (!autoDis.enabled) return;
-  const sig = `${autoDis.maxLevel}|${autoDis.maxQuality}`;
-  if (!force && autoDis.applied && autoDis.appliedSig === sig) return;
-  if (autoDis.busy) return;
-  const token = ++autoDis.token;
+function stopAutoDisTimer(): void {
+  if (autoDis.timer) {
+    clearInterval(autoDis.timer);
+    autoDis.timer = 0;
+  }
+}
+
+async function scanAutoDismantle(): Promise<void> {
+  if (!autoDis.enabled || autoDis.busy) return;
+  const token = autoDis.token;
+  const beforeSig = `${autoDis.action}|${autoDis.error}|${autoDis.applied}|${autoDis.count}`;
   autoDis.busy = true;
-  autoDis.error = "";
-  autoDis.action = "正在设置游戏自动分解规则…";
-  pushState(true);
   try {
     const t = autoDismantleMapping();
     const H = autoDisHolder(t);
     const svc = H && H[t.service];
-    if (!svc || typeof svc[t.save] !== "function") throw new Error("自动分解服务尚未就绪，请先进入游戏");
-    if (typeof svc[t.unlock] === "function" && !svc[t.unlock]()) {
-      throw new Error("当前账号还没解锁游戏自动分解功能");
+    if (!svc || typeof svc[t.dismantle] !== "function") throw new Error("背包服务尚未就绪，请先进入游戏");
+    const model = svc[t.model];
+    if (!model || typeof model[t.map] !== "function") throw new Error("背包数据尚未加载");
+    let map: any = model[t.map]();
+    let loaded = true;
+    try {
+      if (typeof model.JYUK === "function") loaded = Boolean(model.JYUK());
+    } catch (_) {
+      loaded = true;
     }
-    let model: any = typeof svc[t.modelMethod] === "function" ? svc[t.modelMethod]() : null;
-    if (!model) throw new Error("自动分解数据尚未加载");
-    if (typeof svc[t.fetch] === "function") {
+    if ((!map || map.size === 0) && !loaded && typeof svc[t.fetch] === "function" && now() >= autoDis.fetchAt) {
+      autoDis.fetchAt = now() + 10000;
       try {
         await svc[t.fetch]();
       } catch (_) {
-        /* 读取旧设置失败也继续尝试设置新规则 */
+        /* 拉取背包失败时下一轮再试 */
       }
-      model = (typeof svc[t.modelMethod] === "function" ? svc[t.modelMethod]() : null) || model;
+      map = model[t.map]();
+      try {
+        if (typeof model.JYUK === "function") loaded = Boolean(model.JYUK());
+      } catch (_) {
+        /* ignore */
+      }
     }
     if (token !== autoDis.token || !autoDis.enabled) return;
-    let cfgObj: any = null;
-    try {
-      cfgObj = typeof model[t.configMethod] === "function" ? model[t.configMethod]() : null;
-    } catch (_) {
-      cfgObj = null;
-    }
-    const allowedPositions = autoDisAllowed(cfgObj, t.configPositions);
-    const allowedQualities = autoDisAllowed(cfgObj, t.configQualities);
-    const allowedLevels = autoDisAllowed(cfgObj, t.configLevels);
-    const posField = t.fieldPositions;
-    const qField = t.fieldQualities;
-    const lField = t.fieldLevels;
-    if (allowedPositions.length) {
-      model[posField] = new Set(allowedPositions);
-    } else if (!(model[posField] instanceof Set) || model[posField].size <= 0) {
-      // 兜底：常见 8 个装备部位
-      model[posField] = new Set([1, 2, 3, 4, 5, 6, 7, 8]);
-    }
-    if (allowedQualities.length && (!(model[qField] instanceof Set) || model[qField].size <= 0)) {
-      model[qField] = new Set(allowedQualities);
-    }
-    if (allowedLevels.length && (!(model[lField] instanceof Set) || model[lField].size <= 0)) {
-      model[lField] = new Set(allowedLevels);
-    }
-    if (typeof model[t.setQualityMax] === "function") model[t.setQualityMax](autoDis.maxQuality);
-    else model[t.fieldQualityMax] = autoDis.maxQuality;
-    if (typeof model[t.setLevelMax] === "function") model[t.setLevelMax](autoDis.maxLevel);
-    else model[t.fieldLevelMax] = autoDis.maxLevel;
-    const ok = await svc[t.save](model);
-    if (token !== autoDis.token || !autoDis.enabled) return;
-    if (ok) {
+    if (!map || map.size === 0) {
       autoDis.applied = true;
-      autoDis.appliedSig = sig;
-      autoDis.action = `已设置游戏自动分解：≤${autoDis.maxLevel}级、${autoDis.maxQuality}品质及以下（全部部位）`;
       autoDis.error = "";
+      autoDis.action = loaded
+        ? `监控中：背包里暂时没有符合条件（≤${autoDis.maxLevel}级、≤${autoDis.maxQuality}品质）的装备`
+        : "等待背包数据加载…";
+      return;
+    }
+    const qualities: number[] = [];
+    for (let q = 0; q <= 60; q += 1) qualities.push(q);
+    let list: any[] = [];
+    if (typeof model[t.filterQualities] === "function") {
+      list = model[t.filterQualities](qualities) || [];
+    }
+    const ids: any[] = [];
+    for (let i = 0; i < list.length; i += 1) {
+      const item = list[i];
+      if (!item) continue;
+      const q = Number(readEquipField(item, t.quality));
+      const lv = Number(readEquipField(item, t.level));
+      if (!Number.isFinite(q) || !Number.isFinite(lv)) continue;
+      if (q > autoDis.maxQuality || lv > autoDis.maxLevel) continue;
+      let id: any = null;
+      try {
+        id = typeof item.IWUQ === "function" ? item.IWUQ() : null;
+      } catch (_) {
+        id = null;
+      }
+      if (id === null || id === undefined) continue;
+      if (ids.indexOf(id) < 0) ids.push(id);
+    }
+    if (!ids.length) {
+      autoDis.applied = true;
+      autoDis.error = "";
+      autoDis.action = `监控中：没有符合条件（≤${autoDis.maxLevel}级、≤${autoDis.maxQuality}品质）的装备`;
+      return;
+    }
+    autoDis.action = `发现 ${ids.length} 件低品质装备，正在自动分解…`;
+    pushState(true);
+    await svc[t.dismantle](ids);
+    if (token !== autoDis.token || !autoDis.enabled) return;
+    let left = 0;
+    try {
+      const still = model[t.map]();
+      for (let i = 0; i < ids.length; i += 1) {
+        try {
+          if (still && typeof still.has === "function" && still.has(ids[i])) left += 1;
+        } catch (_) {
+          /* ignore */
+        }
+      }
+    } catch (_) {
+      left = 0;
+    }
+    const removed = Math.max(0, ids.length - left);
+    if (removed > 0) {
+      autoDis.count += removed;
+      autoDis.applied = true;
+      autoDis.error = "";
+      autoDis.action = `已自动分解 ${removed} 件（累计 ${autoDis.count} 件）`;
     } else {
       autoDis.applied = false;
-      autoDis.appliedSig = "";
-      autoDis.action = "设置自动分解失败，游戏未接受规则";
-      autoDis.error = autoDis.action;
+      autoDis.error = "游戏没有分解这些装备（可能已锁定或正在穿戴）";
+      autoDis.action = "自动分解未生效：" + autoDis.error;
     }
   } catch (cause) {
     if (token === autoDis.token && autoDis.enabled) {
       autoDis.applied = false;
-      autoDis.appliedSig = "";
       autoDis.error = msgOf(cause);
-      autoDis.action = "自动分解设置失败：" + autoDis.error;
+      autoDis.action = "自动分解失败：" + autoDis.error;
     }
   } finally {
     if (token === autoDis.token) autoDis.busy = false;
-    pushState(true);
+    const afterSig = `${autoDis.action}|${autoDis.error}|${autoDis.applied}|${autoDis.count}`;
+    if (afterSig !== beforeSig) pushState(true);
   }
 }
 
@@ -1354,20 +1390,23 @@ function configureAutoDismantle(raw: any): void {
     autoDis.enabled = false;
     autoDis.busy = false;
     autoDis.applied = false;
-    autoDis.appliedSig = "";
     autoDis.error = "";
     autoDis.action = "已关闭";
+    stopAutoDisTimer();
     return;
   }
   autoDis.enabled = true;
   if (changed) {
     autoDis.applied = false;
-    autoDis.appliedSig = "";
     autoDis.error = "";
+    autoDis.action = "监控中：自动分解装备";
   }
-  if (!autoDis.applied || autoDis.appliedSig !== `${autoDis.maxLevel}|${autoDis.maxQuality}`) {
-    void applyAutoDismantle(true);
+  if (!autoDis.timer) {
+    autoDis.timer = window.setInterval(() => {
+      if (autoDis.enabled) void scanAutoDismantle();
+    }, 1500);
   }
+  if (changed) void scanAutoDismantle();
 }
 
 /* ============================== 快速抢红包 ============================== */
@@ -3005,6 +3044,7 @@ function dispose(): void {
   autoDis.token += 1;
   autoDis.enabled = false;
   autoDis.busy = false;
+  stopAutoDisTimer();
   disableRed();
 }
 
