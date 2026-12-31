@@ -925,7 +925,7 @@ onUnmounted(() => {
         <button class="primary" :disabled="busy" @click="openGame">
           {{ status.gameOpen ? "返回游戏窗口" : "打开游戏窗口" }}
         </button>
-        <button class="ghost" :disabled="busy || !status.gameOpen" @click="reloadGame">
+        <button v-if="!isAndroid" class="ghost" :disabled="busy || !status.gameOpen" @click="reloadGame">
           刷新游戏页面
         </button>
         <button class="ghost" :disabled="busy || !status.gameOpen" @click="closeGame">
