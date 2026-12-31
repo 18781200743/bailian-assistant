@@ -347,6 +347,7 @@ const chest = {
   funcBusy: false,
   funcUntil: 0,
   closeUntil: 0,
+  rewardBase: null as any[] | null,
   move: null as any,
 };
 
@@ -392,6 +393,7 @@ function ensureChestScope(ctx: any) {
   if (key === chest.scope) return;
   chest.scope = key;
   chest.closeUntil = 0;
+  chest.rewardBase = null;
   chest.done = Object.create(null);
   chest.retry = Object.create(null);
   chest.fails = Object.create(null);
@@ -682,13 +684,144 @@ function chestCloseRewardPopup(info: any): boolean {
         comp[closeMethod]();
         return true;
       }
+      reward.emit("click", comp || reward);
+      return true;
     } catch (_) {
       /* next */
     }
   }
-  // 不再扫描通用 Popup 去点任意“确定/关闭”按钮：背包/装备分解/确认弹窗都在 Popup 里，
-  // 会自动把别人的对话框点掉，只保留上面两个明确的宝箱奖励视图关闭逻辑。
+  // 只关闭“开箱后新出现”的弹窗：对照开箱前记录的 Popup 子节点，老界面（背包/分解等）一律不碰
+  const popup = chestFindNode("Popup", true);
+  if (!popup) return false;
+  const base = chest.rewardBase || [];
+  const skipNames: Record<string, boolean> = {
+    TopView: true,
+    SaveArea: true,
+    FunctionChestPreviewView: true,
+    RewardDisplayView: true,
+    Modal_RewardDisplayView: true,
+  };
+  const words = [
+    "确定",
+    "确认",
+    "继续",
+    "点击继续",
+    "关闭",
+    "好的",
+    "知道了",
+    "点击关闭",
+    "点击空白处关闭",
+    "点击空白区域关闭界面",
+    "点击任意处关闭",
+  ];
+  const views = popup.children || [];
+  for (let v = 0; v < views.length; v += 1) {
+    const view = views[v];
+    if (!view || !view.activeInHierarchy) continue;
+    if (base.indexOf(view) >= 0) continue;
+    if (skipNames[String(view.name || "")]) continue;
+    let hit: any = null;
+    let fallback: any = null;
+    const stack: any[] = [view];
+    let guard = 0;
+    while (stack.length && guard < 800) {
+      guard += 1;
+      const n = stack.pop();
+      if (!n || n.activeInHierarchy === false) continue;
+      const comps = n._components || [];
+      for (let i = 0; i < comps.length; i += 1) {
+        let cls = "";
+        try {
+          cls = w.cc.js.getClassName(comps[i]);
+        } catch (_) {
+          cls = "";
+        }
+        if (cls === "cc.Button" && !fallback) fallback = { node: n, comp: comps[i] };
+        if (cls === "cc.Label") {
+          const text = String(comps[i].string || "").trim();
+          if (text && words.indexOf(text) >= 0) {
+            hit = n;
+            break;
+          }
+        }
+      }
+      if (hit) break;
+      const kids = n.children || [];
+      for (let j = 0; j < kids.length; j += 1) stack.push(kids[j]);
+    }
+    let target: any = null;
+    if (hit) {
+      let p = hit;
+      let btn: any = null;
+      while (p && p !== popup) {
+        const cs = p._components || [];
+        for (let i = 0; i < cs.length; i += 1) {
+          try {
+            if (w.cc.js.getClassName(cs[i]) === "cc.Button") {
+              btn = cs[i];
+              break;
+            }
+          } catch (_) {
+            /* ignore */
+          }
+        }
+        if (btn) break;
+        p = p.parent;
+      }
+      target = { node: (btn && btn.node) || hit, comp: btn || null };
+    } else if (fallback && /Reward|Result|Award|Obtain|Chest|Tips/i.test(String(view.name))) {
+      target = fallback;
+    }
+    if (target) {
+      try {
+        target.node.emit("click", target.comp || target.node);
+        return true;
+      } catch (_) {
+        /* next */
+      }
+    }
+  }
   return false;
+}
+
+/** 记录开箱前的 Popup 弹窗列表，之后只清理开箱新出现的奖励弹窗。 */
+function chestPopupBaseNodes(): any[] {
+  try {
+    const popup = chestFindNode("Popup", true);
+    if (!popup) return [];
+    const views = popup.children || [];
+    const out: any[] = [];
+    for (let i = 0; i < views.length; i += 1) {
+      const v = views[i];
+      if (v && v.activeInHierarchy) out.push(v);
+    }
+    return out;
+  } catch (_) {
+    return [];
+  }
+}
+
+/** 开箱后给奖励弹窗留出关闭窗口；顺带处理弹窗出现比回包稍晚的情况。 */
+function tickChestReward(info: any): boolean {
+  const ts = now();
+  if (ts >= chest.closeUntil) {
+    if (chest.closeUntil) {
+      chest.closeUntil = 0;
+      chest.rewardBase = null;
+    }
+    return false;
+  }
+  // 背包/分解/确认框打开时绝不点任何弹窗按钮
+  if (chestOtherUiOpen(true)) {
+    chest.closeUntil = 0;
+    chest.rewardBase = null;
+    return false;
+  }
+  if (!chest.funcBusy && chestCloseRewardPopup(info)) {
+    chest.closeUntil = now() + 300;
+    chest.rewardBase = null;
+  }
+  return now() < chest.closeUntil;
 }
 
 function tickFunctionChest(service: any, info: any): boolean {
@@ -696,15 +829,6 @@ function tickFunctionChest(service: any, info: any): boolean {
   if (!fc) return false;
   const ts = now();
   if (chest.funcBusy && ts > chest.funcUntil) chest.funcBusy = false;
-  if (ts < chest.closeUntil) {
-    // 只有其它界面都没开时才关宝箱自己的奖励弹窗；背包/分解/确认框打开时直接取消
-    if (chestOtherUiOpen(true)) {
-      chest.closeUntil = 0;
-    } else {
-      if (!chest.funcBusy && chestCloseRewardPopup(info)) chest.closeUntil = now() + 300;
-      if (ts < chest.closeUntil) return true;
-    }
-  }
   if (chestOtherUiOpen(false)) {
     chest.reason = "检测到背包/分解等界面，已暂停自动宝箱";
     return true;
@@ -739,17 +863,20 @@ function tickFunctionChest(service: any, info: any): boolean {
     chest.funcBusy = true;
     chest.funcUntil = ts + Math.max(5000, Number(fc.claimTimeoutMs) || 20000);
     chest.reason = doubled ? "正在双倍领取宝箱…" : "正在领取宝箱…";
+    const rewardBase = chestPopupBaseNodes();
     Promise.resolve(preview[method]())
       .then(() => {
         chest.count += 1;
         chest.reason = (doubled ? "已双倍领取宝箱（" : "已领取宝箱（") + chest.count + " 次）";
         chest.funcBusy = false;
-        chest.closeUntil = now() + 2200;
+        chest.rewardBase = rewardBase;
+        chest.closeUntil = now() + 2500;
         pushState();
       })
       .catch((cause) => {
         chest.funcBusy = false;
-        chest.closeUntil = now() + 2000;
+        chest.rewardBase = null;
+        chest.closeUntil = 0;
         chest.reason = "领取宝箱失败：" + msgOf(cause);
         pushState();
       });
@@ -807,6 +934,10 @@ function tickChest() {
     return;
   }
   ensureChestScope(ctx);
+  if (tickChestReward(info)) {
+    chestStopMove();
+    return;
+  }
   if (chestOtherUiOpen(false)) {
     chestStopMove();
     chest.reason = "检测到背包/分解等界面，已暂停自动宝箱";
@@ -844,6 +975,7 @@ function tickChest() {
         chest.nextAt = now() + Math.max(2000, Number(info.intervalMs) || 8000);
         chest.busy = true;
         chest.reason = "正在开宝箱（惊喜宝箱）…";
+        const rewardBase = chestPopupBaseNodes();
         try {
           const pending = service[info.open || "PHMN"](ctx.mapId, ctx.locId);
           chest.count += 1;
@@ -856,6 +988,10 @@ function tickChest() {
               if (code === null) chest.reason = "已尝试开启宝箱（" + chest.count + " 次）";
               else if (code === 0) chest.reason = "已开启宝箱（" + chest.count + " 次）";
               else chest.reason = "开宝箱失败：错误码 " + code;
+              if (code === null || code === 0) {
+                chest.rewardBase = rewardBase;
+                chest.closeUntil = now() + 2500;
+              }
               pushState();
             }, (cause: unknown) => {
               chest.reason = "开宝箱失败：" + msgOf(cause);
@@ -960,6 +1096,7 @@ function tickChest() {
   chest.nextAt = now() + Math.max(2000, Number(info.intervalMs) || 8000);
   chest.busy = true;
   chest.reason = "正在开宝箱（" + target.pklj + "）…";
+  const normalRewardBase = chestPopupBaseNodes();
   try {
     const pending = service[info.interact || "AIYE"](target.zskd, ctx.mapId, ctx.locId);
     chest.count += 1;
@@ -978,6 +1115,10 @@ function tickChest() {
           if (chest.fails[target.pklj] >= 3) chest.done[target.pklj] = 1;
           chest.retry[target.pklj] = now() + 60000;
           chest.reason = "开宝箱失败：错误码 " + code;
+        }
+        if (code === null || code === 0) {
+          chest.rewardBase = normalRewardBase;
+          chest.closeUntil = now() + 2500;
         }
         pushState();
       }, (cause: unknown) => {
