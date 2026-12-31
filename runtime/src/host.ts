@@ -59,6 +59,15 @@ export interface FeaturesPayload {
     kills: { mob: number; boss: number };
   };
   chest: { enabled: boolean; count: number; busy: boolean; reason: string };
+  autoDismantle: {
+    enabled: boolean;
+    maxLevel: number;
+    maxQuality: number;
+    busy: boolean;
+    applied: boolean;
+    action: string;
+    error: string;
+  };
   red: {
     enabled: boolean;
     gapMode: string;

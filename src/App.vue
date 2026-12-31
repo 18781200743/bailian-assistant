@@ -62,6 +62,15 @@ interface FeaturesStatus {
     kills: { mob: number; boss: number };
   };
   chest: { enabled: boolean; count: number; busy: boolean; reason: string };
+  autoDismantle: {
+    enabled: boolean;
+    maxLevel: number;
+    maxQuality: number;
+    busy: boolean;
+    applied: boolean;
+    action: string;
+    error: string;
+  };
   red: {
     enabled: boolean;
     gapMode: string;
@@ -81,6 +90,9 @@ interface FeaturesConfig {
   bossEnabled: boolean;
   bossSeconds: number;
   chestEnabled: boolean;
+  autoDismantleEnabled: boolean;
+  autoDismantleMaxLevel: number;
+  autoDismantleMaxQuality: number;
   redEnabled: boolean;
   redGap: string;
   redChannels: { world: boolean; cross: boolean; guild: boolean };
@@ -92,6 +104,14 @@ const FEATURES_KEY = "bailian.features.config.v1";
 const GACHA_KEY = "bailian.gacha.config.v1";
 const FASTFARM_KEY = "bailian.fastfarm.config.v1";
 const RED_GAPS = ["1-10", "10-50", "50-100", "100-200"];
+const QUALITY_OPTIONS = [
+  { value: 1, label: "普通（白）及以下" },
+  { value: 2, label: "精良（绿）及以下" },
+  { value: 3, label: "稀有（蓝）及以下" },
+  { value: 4, label: "史诗（紫）及以下" },
+  { value: 5, label: "传说（橙）及以下" },
+  { value: 6, label: "神话（红）及以下" },
+];
 
 interface TrainingStatus {
   enabled: boolean;
@@ -225,6 +245,15 @@ const features = ref<FeaturesStatus>({
     kills: { mob: 0, boss: 0 },
   },
   chest: { enabled: false, count: 0, busy: false, reason: "已关闭" },
+  autoDismantle: {
+    enabled: false,
+    maxLevel: 105,
+    maxQuality: 5,
+    busy: false,
+    applied: false,
+    action: "已关闭",
+    error: "",
+  },
   red: {
     enabled: false,
     gapMode: "100-200",
@@ -243,6 +272,9 @@ const featuresConfig = reactive<FeaturesConfig>({
   bossEnabled: false,
   bossSeconds: 3,
   chestEnabled: false,
+  autoDismantleEnabled: false,
+  autoDismantleMaxLevel: 105,
+  autoDismantleMaxQuality: 5,
   redEnabled: false,
   redGap: "100-200",
   redChannels: { world: true, cross: true, guild: true },
@@ -433,6 +465,8 @@ function loadSavedFeatures(): void {
     const saved = JSON.parse(raw) as Partial<FeaturesConfig>;
     if (Number.isFinite(saved.mobSeconds)) featuresConfig.mobSeconds = Number(saved.mobSeconds);
     if (Number.isFinite(saved.bossSeconds)) featuresConfig.bossSeconds = Number(saved.bossSeconds);
+    if (Number.isFinite(saved.autoDismantleMaxLevel)) featuresConfig.autoDismantleMaxLevel = Number(saved.autoDismantleMaxLevel);
+    if (Number.isFinite(saved.autoDismantleMaxQuality)) featuresConfig.autoDismantleMaxQuality = Number(saved.autoDismantleMaxQuality);
     if (saved.redGap && RED_GAPS.includes(saved.redGap)) featuresConfig.redGap = saved.redGap;
     if (saved.redChannels) {
       featuresConfig.redChannels.world = saved.redChannels.world !== false;
@@ -449,6 +483,8 @@ function saveFeatures(): void {
     localStorage.setItem(FEATURES_KEY, JSON.stringify({
       mobSeconds: featuresConfig.mobSeconds,
       bossSeconds: featuresConfig.bossSeconds,
+      autoDismantleMaxLevel: featuresConfig.autoDismantleMaxLevel,
+      autoDismantleMaxQuality: featuresConfig.autoDismantleMaxQuality,
       redGap: featuresConfig.redGap,
       redChannels: featuresConfig.redChannels,
     }));
@@ -689,6 +725,7 @@ async function refresh(): Promise<void> {
       !features.value.map.mob.enabled
       && !features.value.map.boss.enabled
       && !features.value.chest.enabled
+      && !features.value.autoDismantle.enabled
       && !features.value.red.enabled
     ) {
       await invoke("set_features_config", { config: { ...featuresConfig, redChannels: { ...featuresConfig.redChannels } } });
@@ -755,6 +792,23 @@ async function toggleBoss(): Promise<void> {
 async function toggleChest(): Promise<void> {
   featuresConfig.chestEnabled = !features.value.chest.enabled;
   await applyFeaturesConfig();
+}
+
+async function toggleAutoDismantle(): Promise<void> {
+  featuresConfig.autoDismantleEnabled = !features.value.autoDismantle.enabled;
+  await applyFeaturesConfig();
+}
+
+function onAutoDismantleChange(): void {
+  featuresConfig.autoDismantleMaxLevel = Math.min(
+    999,
+    Math.max(0, Math.round(Number(featuresConfig.autoDismantleMaxLevel) || 0)),
+  );
+  featuresConfig.autoDismantleMaxQuality = Math.min(
+    9,
+    Math.max(1, Math.round(Number(featuresConfig.autoDismantleMaxQuality) || 5)),
+  );
+  void applyFeaturesConfig();
 }
 
 async function toggleRed(): Promise<void> {
@@ -868,6 +922,7 @@ onMounted(async () => {
     featuresConfig.mobEnabled = event.payload.map.mob.enabled;
     featuresConfig.bossEnabled = event.payload.map.boss.enabled;
     featuresConfig.chestEnabled = event.payload.chest.enabled;
+    featuresConfig.autoDismantleEnabled = event.payload.autoDismantle.enabled;
     featuresConfig.redEnabled = event.payload.red.enabled;
   });
   unlistenGacha = await listen<GachaStatus>("gacha-state", (event) => {
@@ -995,6 +1050,44 @@ onUnmounted(() => {
       <p class="hint">小怪：{{ features.map.mob.reason }}</p>
       <p class="hint">BOSS：{{ features.map.boss.reason }}</p>
       <p class="hint">自动开宝箱：{{ features.chest.reason }}（已开 {{ features.chest.count }} 次）</p>
+    </section>
+
+    <section v-if="page === 'features'" class="card">
+      <div class="status-head">
+        <span class="dot" :class="features.autoDismantle.applied ? 'ok' : features.autoDismantle.enabled ? 'wait' : 'idle'"></span>
+        <span class="phase">自动分解装备</span>
+        <span class="open-flag">{{ features.autoDismantle.applied ? "已生效" : features.autoDismantle.enabled ? "设置中" : "已关闭" }}</span>
+      </div>
+
+      <div class="row">
+        <label for="auto-dis-level">最高等级</label>
+        <input
+          id="auto-dis-level"
+          v-model.number="featuresConfig.autoDismantleMaxLevel"
+          type="number"
+          min="0"
+          max="999"
+          @change="onAutoDismantleChange"
+        />
+        <select
+          v-model.number="featuresConfig.autoDismantleMaxQuality"
+          :disabled="features.autoDismantle.enabled"
+          @change="onAutoDismantleChange"
+        >
+          <option v-for="item in QUALITY_OPTIONS" :key="item.value" :value="item.value">{{ item.label }}</option>
+        </select>
+      </div>
+
+      <div class="actions">
+        <button class="primary" :disabled="!status.gameOpen || busy || features.autoDismantle.busy" @click="toggleAutoDismantle">
+          {{ features.autoDismantle.enabled ? "关闭自动分解" : "开启自动分解" }}
+        </button>
+      </div>
+
+      <p class="hint">使用游戏自带的自动分解规则：{{ featuresConfig.autoDismantleMaxLevel }} 级及以下、{{ QUALITY_OPTIONS.find((item) => item.value === Number(featuresConfig.autoDismantleMaxQuality))?.label || "传说（橙）及以下" }}、全部部位。</p>
+      <p class="hint">{{ features.autoDismantle.action }}</p>
+      <p v-if="features.autoDismantle.error" class="error">{{ features.autoDismantle.error }}</p>
+      <p v-if="featuresError" class="error">{{ featuresError }}</p>
     </section>
 
     <section v-if="page === 'features'" class="card">

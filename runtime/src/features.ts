@@ -17,6 +17,9 @@ interface FeatureConfig {
   bossEnabled: boolean;
   bossSeconds: number;
   chestEnabled: boolean;
+  autoDismantleEnabled: boolean;
+  autoDismantleMaxLevel: number;
+  autoDismantleMaxQuality: number;
   redEnabled: boolean;
   redGap: string;
   redChannels: { world: boolean; cross: boolean; guild: boolean };
@@ -28,6 +31,9 @@ const cfg: FeatureConfig = {
   bossEnabled: false,
   bossSeconds: 3,
   chestEnabled: false,
+  autoDismantleEnabled: false,
+  autoDismantleMaxLevel: 105,
+  autoDismantleMaxQuality: 5,
   redEnabled: false,
   redGap: "100-200",
   redChannels: { world: true, cross: true, guild: true },
@@ -1208,6 +1214,160 @@ function resetChestTimer() {
       chest.reason = "宝箱异常：" + msgOf(cause);
     }
   }, 500);
+}
+
+/* ============================== 自动分解装备 ============================== */
+
+const autoDis = {
+  enabled: false,
+  maxLevel: 105,
+  maxQuality: 5,
+  busy: false,
+  applied: false,
+  action: "已关闭",
+  error: "",
+  appliedSig: "",
+  token: 0,
+};
+
+function autoDismantleMapping() {
+  const build = detectBuild();
+  const m = build ? mappingForBuild(build) : null;
+  if (!m || !m.autoDismantle) throw new Error("当前版本还没有自动分解映射");
+  return m.autoDismantle;
+}
+
+function autoDisHolder(t: any): any {
+  const system = w.System;
+  const mod = system && typeof system.get === "function" ? system.get(t.holderModule) : null;
+  return mod && mod[t.holder];
+}
+
+function autoDisAllowed(cfgObj: any, method: string): any[] {
+  try {
+    if (cfgObj && typeof cfgObj[method] === "function") {
+      const list = cfgObj[method]();
+      if (Array.isArray(list)) return list.slice();
+    }
+  } catch (_) {
+    /* ignore */
+  }
+  return [];
+}
+
+async function applyAutoDismantle(force = false): Promise<void> {
+  if (!autoDis.enabled) return;
+  const sig = `${autoDis.maxLevel}|${autoDis.maxQuality}`;
+  if (!force && autoDis.applied && autoDis.appliedSig === sig) return;
+  if (autoDis.busy) return;
+  const token = ++autoDis.token;
+  autoDis.busy = true;
+  autoDis.error = "";
+  autoDis.action = "正在设置游戏自动分解规则…";
+  pushState(true);
+  try {
+    const t = autoDismantleMapping();
+    const H = autoDisHolder(t);
+    const svc = H && H[t.service];
+    if (!svc || typeof svc[t.save] !== "function") throw new Error("自动分解服务尚未就绪，请先进入游戏");
+    if (typeof svc[t.unlock] === "function" && !svc[t.unlock]()) {
+      throw new Error("当前账号还没解锁游戏自动分解功能");
+    }
+    let model: any = typeof svc[t.modelMethod] === "function" ? svc[t.modelMethod]() : null;
+    if (!model) throw new Error("自动分解数据尚未加载");
+    if (typeof svc[t.fetch] === "function") {
+      try {
+        await svc[t.fetch]();
+      } catch (_) {
+        /* 读取旧设置失败也继续尝试设置新规则 */
+      }
+      model = (typeof svc[t.modelMethod] === "function" ? svc[t.modelMethod]() : null) || model;
+    }
+    if (token !== autoDis.token || !autoDis.enabled) return;
+    let cfgObj: any = null;
+    try {
+      cfgObj = typeof model[t.configMethod] === "function" ? model[t.configMethod]() : null;
+    } catch (_) {
+      cfgObj = null;
+    }
+    const allowedPositions = autoDisAllowed(cfgObj, t.configPositions);
+    const allowedQualities = autoDisAllowed(cfgObj, t.configQualities);
+    const allowedLevels = autoDisAllowed(cfgObj, t.configLevels);
+    const posField = t.fieldPositions;
+    const qField = t.fieldQualities;
+    const lField = t.fieldLevels;
+    if (allowedPositions.length) {
+      model[posField] = new Set(allowedPositions);
+    } else if (!(model[posField] instanceof Set) || model[posField].size <= 0) {
+      // 兜底：常见 8 个装备部位
+      model[posField] = new Set([1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+    if (allowedQualities.length && (!(model[qField] instanceof Set) || model[qField].size <= 0)) {
+      model[qField] = new Set(allowedQualities);
+    }
+    if (allowedLevels.length && (!(model[lField] instanceof Set) || model[lField].size <= 0)) {
+      model[lField] = new Set(allowedLevels);
+    }
+    if (typeof model[t.setQualityMax] === "function") model[t.setQualityMax](autoDis.maxQuality);
+    else model[t.fieldQualityMax] = autoDis.maxQuality;
+    if (typeof model[t.setLevelMax] === "function") model[t.setLevelMax](autoDis.maxLevel);
+    else model[t.fieldLevelMax] = autoDis.maxLevel;
+    const ok = await svc[t.save](model);
+    if (token !== autoDis.token || !autoDis.enabled) return;
+    if (ok) {
+      autoDis.applied = true;
+      autoDis.appliedSig = sig;
+      autoDis.action = `已设置游戏自动分解：≤${autoDis.maxLevel}级、${autoDis.maxQuality}品质及以下（全部部位）`;
+      autoDis.error = "";
+    } else {
+      autoDis.applied = false;
+      autoDis.appliedSig = "";
+      autoDis.action = "设置自动分解失败，游戏未接受规则";
+      autoDis.error = autoDis.action;
+    }
+  } catch (cause) {
+    if (token === autoDis.token && autoDis.enabled) {
+      autoDis.applied = false;
+      autoDis.appliedSig = "";
+      autoDis.error = msgOf(cause);
+      autoDis.action = "自动分解设置失败：" + autoDis.error;
+    }
+  } finally {
+    if (token === autoDis.token) autoDis.busy = false;
+    pushState(true);
+  }
+}
+
+function configureAutoDismantle(raw: any): void {
+  const enabled = Boolean(raw.autoDismantleEnabled);
+  let maxLevel = Number(raw.autoDismantleMaxLevel);
+  if (!Number.isFinite(maxLevel)) maxLevel = 105;
+  maxLevel = Math.max(0, Math.min(999, Math.round(maxLevel)));
+  let maxQuality = Number(raw.autoDismantleMaxQuality);
+  if (!Number.isFinite(maxQuality)) maxQuality = 5;
+  maxQuality = Math.max(1, Math.min(9, Math.round(maxQuality)));
+  const changed = enabled !== autoDis.enabled || maxLevel !== autoDis.maxLevel || maxQuality !== autoDis.maxQuality;
+  autoDis.maxLevel = maxLevel;
+  autoDis.maxQuality = maxQuality;
+  if (!enabled) {
+    autoDis.token += 1;
+    autoDis.enabled = false;
+    autoDis.busy = false;
+    autoDis.applied = false;
+    autoDis.appliedSig = "";
+    autoDis.error = "";
+    autoDis.action = "已关闭";
+    return;
+  }
+  autoDis.enabled = true;
+  if (changed) {
+    autoDis.applied = false;
+    autoDis.appliedSig = "";
+    autoDis.error = "";
+  }
+  if (!autoDis.applied || autoDis.appliedSig !== `${autoDis.maxLevel}|${autoDis.maxQuality}`) {
+    void applyAutoDismantle(true);
+  }
 }
 
 /* ============================== 快速抢红包 ============================== */
@@ -2715,6 +2875,15 @@ function snapshot(): FeaturesPayload {
       kills: { ...mapState.kills },
     },
     chest: { enabled: chest.enabled, count: chest.count, busy: chest.busy, reason: chest.reason },
+    autoDismantle: {
+      enabled: autoDis.enabled,
+      maxLevel: autoDis.maxLevel,
+      maxQuality: autoDis.maxQuality,
+      busy: autoDis.busy,
+      applied: autoDis.applied,
+      action: autoDis.action,
+      error: autoDis.error,
+    },
     red: {
       enabled: red.enabled,
       gapMode: red.gapMode,
@@ -2799,6 +2968,9 @@ function configure(raw: any): { ok: boolean; message: string } {
     resetChestTimer();
   }
 
+  // 自动分解装备
+  configureAutoDismantle(raw);
+
   // 快速抢红包
   const redEnabled = Boolean(raw.redEnabled);
   if (raw.redGap && GAP_MODES[raw.redGap]) red.gapMode = raw.redGap;
@@ -2830,6 +3002,9 @@ function dispose(): void {
   stopMap();
   chest.enabled = false;
   resetChestTimer();
+  autoDis.token += 1;
+  autoDis.enabled = false;
+  autoDis.busy = false;
   disableRed();
 }
 

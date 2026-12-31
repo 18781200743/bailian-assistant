@@ -324,6 +324,9 @@ struct FeaturesConfig {
     boss_enabled: bool,
     boss_seconds: f64,
     chest_enabled: bool,
+    auto_dismantle_enabled: bool,
+    auto_dismantle_max_level: f64,
+    auto_dismantle_max_quality: f64,
     red_enabled: bool,
     red_gap: String,
     red_channels: RedChannels,
@@ -337,6 +340,9 @@ impl Default for FeaturesConfig {
             boss_enabled: false,
             boss_seconds: 3.0,
             chest_enabled: false,
+            auto_dismantle_enabled: false,
+            auto_dismantle_max_level: 105.0,
+            auto_dismantle_max_quality: 5.0,
             red_enabled: false,
             red_gap: "100-200".to_string(),
             red_channels: RedChannels::default(),
@@ -379,6 +385,32 @@ struct ChestPart {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+struct AutoDismantlePart {
+    enabled: bool,
+    max_level: f64,
+    max_quality: f64,
+    busy: bool,
+    applied: bool,
+    action: String,
+    error: String,
+}
+
+impl Default for AutoDismantlePart {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_level: 105.0,
+            max_quality: 5.0,
+            busy: false,
+            applied: false,
+            action: "已关闭".to_string(),
+            error: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 struct RedPart {
     enabled: bool,
     gap_mode: String,
@@ -412,6 +444,7 @@ impl Default for RedPart {
 struct FeaturesPayload {
     map: MapFeaturePart,
     chest: ChestPart,
+    auto_dismantle: AutoDismantlePart,
     red: RedPart,
 }
 
@@ -794,6 +827,10 @@ fn sanitize_features(mut payload: FeaturesPayload) -> FeaturesPayload {
     payload.map.mob.reason = cap_text(&payload.map.mob.reason, 240);
     payload.map.boss.reason = cap_text(&payload.map.boss.reason, 240);
     payload.chest.reason = cap_text(&payload.chest.reason, 240);
+    payload.auto_dismantle.max_level = payload.auto_dismantle.max_level.clamp(0.0, 999.0);
+    payload.auto_dismantle.max_quality = payload.auto_dismantle.max_quality.clamp(1.0, 9.0);
+    payload.auto_dismantle.action = cap_text(&payload.auto_dismantle.action, 240);
+    payload.auto_dismantle.error = cap_text(&payload.auto_dismantle.error, 240);
     payload.red.reason = cap_text(&payload.red.reason, 240);
     payload.red.role = cap_text(&payload.red.role, 80);
     if !matches!(payload.red.gap_mode.as_str(), "1-10" | "10-50" | "50-100" | "100-200") {
@@ -1149,6 +1186,9 @@ fn set_features_config(
             boss_enabled: config.boss_enabled,
             boss_seconds: config.boss_seconds.clamp(1.0, 600.0),
             chest_enabled: config.chest_enabled,
+            auto_dismantle_enabled: config.auto_dismantle_enabled,
+            auto_dismantle_max_level: config.auto_dismantle_max_level.clamp(0.0, 999.0),
+            auto_dismantle_max_quality: config.auto_dismantle_max_quality.clamp(1.0, 9.0),
             red_enabled: config.red_enabled,
             red_gap: if matches!(config.red_gap.as_str(), "1-10" | "10-50" | "50-100" | "100-200") {
                 config.red_gap.clone()
@@ -1160,6 +1200,7 @@ fn set_features_config(
         let prev_mob = data.features.map.mob.enabled;
         let prev_boss = data.features.map.boss.enabled;
         let prev_chest = data.features.chest.enabled;
+        let prev_auto_dismantle = data.features.auto_dismantle.enabled;
         let prev_red = data.features.red.enabled;
         data.features_config = normalized.clone();
         data.features.map.mob.enabled = normalized.mob_enabled;
@@ -1167,6 +1208,20 @@ fn set_features_config(
         data.features.map.boss.enabled = normalized.boss_enabled;
         data.features.map.boss.seconds = normalized.boss_seconds;
         data.features.chest.enabled = normalized.chest_enabled;
+        data.features.auto_dismantle.enabled = normalized.auto_dismantle_enabled;
+        data.features.auto_dismantle.max_level = normalized.auto_dismantle_max_level;
+        data.features.auto_dismantle.max_quality = normalized.auto_dismantle_max_quality;
+        if normalized.auto_dismantle_enabled && !prev_auto_dismantle {
+            data.features.auto_dismantle.busy = true;
+            data.features.auto_dismantle.applied = false;
+            data.features.auto_dismantle.action = "正在设置…".to_string();
+            data.features.auto_dismantle.error.clear();
+        } else if !normalized.auto_dismantle_enabled {
+            data.features.auto_dismantle.busy = false;
+            data.features.auto_dismantle.applied = false;
+            data.features.auto_dismantle.action = "已关闭".to_string();
+            data.features.auto_dismantle.error.clear();
+        }
         data.features.red.enabled = normalized.red_enabled;
         data.features.red.gap_mode = normalized.red_gap.clone();
         data.features.red.channels = normalized.red_channels.clone();

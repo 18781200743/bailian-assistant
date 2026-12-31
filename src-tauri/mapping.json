@@ -3244,6 +3244,27 @@
         "marker": "AUXW",
         "failType": "BQLC"
       },
+      "autoDismantle": {
+        "note": "装备自动分解：VXAG(GNYG/IKSK/BJUF) 读写游戏自带自动分解规则；DEVL 模型 MVTU=最高品质, HRHN=最高等级, KDVK=部位集合",
+        "holderModule": "chunks:///_virtual/JZWE.ts",
+        "holder": "QLDX",
+        "service": "VXAG",
+        "modelMethod": "GNYG",
+        "fetch": "IKSK",
+        "save": "BJUF",
+        "unlock": "MNNF",
+        "configMethod": "VQUV",
+        "setQualityMax": "JXCD",
+        "setLevelMax": "FFJU",
+        "fieldQualityMax": "MVTU",
+        "fieldLevelMax": "HRHN",
+        "fieldPositions": "KDVK",
+        "fieldQualities": "YORX",
+        "fieldLevels": "FSDX",
+        "configPositions": "ECZW",
+        "configQualities": "OUPZ",
+        "configLevels": "YBYW"
+      },
       "translatedFrom": "65117",
       "clearStuck": {
         "flags": [
