@@ -1180,6 +1180,8 @@ function tickChest() {
   }
 }
 
+let chestStateSig = "";
+
 function resetChestTimer() {
   if (chest.timer) {
     clearInterval(chest.timer);
@@ -1191,11 +1193,17 @@ function resetChestTimer() {
   }
   chest.nextAt = 0;
   chest.funcScanAt = 0;
+  chestStateSig = "";
   chest.timer = window.setInterval(() => {
     if (!chest.enabled) return;
     try {
       tickChest();
-      pushState();
+      // 空闲时状态没变就不重复上报宿主/改写标题，避免每秒一次无意义的 IPC
+      const sig = chest.reason + "|" + chest.count + "|" + (chest.busy ? 1 : 0);
+      if (sig !== chestStateSig) {
+        chestStateSig = sig;
+        pushState();
+      }
     } catch (cause) {
       chest.reason = "宝箱异常：" + msgOf(cause);
     }
