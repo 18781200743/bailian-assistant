@@ -495,6 +495,9 @@ function chestResultCode(res: any): number | null {
 }
 
 function chestStopMove() {
+  // 只有确实发过自动寻路才需要停止；之前每 500ms 无条件调用移动接口(0)，
+  // 会把玩家手动摇杆移动反复打断，表现为开启自动宝箱后走路一卡一卡。
+  if (!chest.move) return;
   chest.move = null;
   try {
     const info = chestMapping();
@@ -507,8 +510,17 @@ function chestStopMove() {
   }
 }
 
+// 场景树很大，不能每次轮询都整棵树 DFS 查找，否则会周期性卡顿。
+// 节点/UI 管理器都是常驻对象，缓存引用并用 isValid 判断是否被销毁。
+const chestNodeCache = Object.create(null) as Record<string, any>;
+
 function chestFindNode(name: string, activeOnly: boolean): any {
   try {
+    const cached = chestNodeCache[name];
+    if (cached && cached.isValid !== false) {
+      return !activeOnly || cached.activeInHierarchy ? cached : null;
+    }
+    if (cached) delete chestNodeCache[name];
     const cc = w.cc;
     const scene = cc && cc.director && cc.director.getScene();
     if (!scene) return null;
@@ -516,7 +528,48 @@ function chestFindNode(name: string, activeOnly: boolean): any {
     while (stack.length) {
       const n = stack.pop();
       if (!n) continue;
-      if (n.name === name && (!activeOnly || n.activeInHierarchy)) return n;
+      if (n.name === name && (!activeOnly || n.activeInHierarchy)) {
+        chestNodeCache[name] = n;
+        return n;
+      }
+      const kids = n.children || [];
+      for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+    }
+  } catch (_) {
+    /* ignore */
+  }
+  return null;
+}
+
+let chestUiManager: any = null;
+let chestUiManagerNextAt = 0;
+
+function chestGetUiManager(): any {
+  if (chestUiManager && chestUiManager.isValid !== false && chestUiManager.KLML instanceof Map) {
+    return chestUiManager;
+  }
+  const ts = now();
+  if (ts < chestUiManagerNextAt) return null;
+  chestUiManagerNextAt = ts + 1500;
+  chestUiManager = null;
+  try {
+    const cc = w.cc;
+    const scene = cc && cc.director && cc.director.getScene && cc.director.getScene();
+    if (!scene) return null;
+    const stack: any[] = [scene];
+    let guard = 0;
+    while (stack.length && guard < 8000) {
+      guard += 1;
+      const n = stack.pop();
+      if (!n || n.activeInHierarchy === false) continue;
+      const comps = n._components || [];
+      for (let i = 0; i < comps.length; i += 1) {
+        const c = comps[i];
+        if (c && c.KLML instanceof Map && typeof c.KTGX === "function") {
+          chestUiManager = c;
+          return c;
+        }
+      }
       const kids = n.children || [];
       for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
     }
@@ -546,43 +599,34 @@ function chestBlockedViewName(name: string): boolean {
 /** 检测背包/装备分解/确认弹窗等其它界面是否打开；打开时自动宝箱必须暂停，避免误点其它按钮。 */
 function chestOtherUiOpen(allowReward: boolean): boolean {
   try {
-    if (!allowReward) {
-      if (chestFindNode("RewardDisplayView", true) || chestFindNode("Modal_RewardDisplayView", true)) return true;
+    // 优先按 UI 管理器当前真正打开的视图列表判断：O(打开界面数)，不用扫整棵场景树
+    const uiManager = chestGetUiManager();
+    if (uiManager && uiManager.KLML instanceof Map) {
+      let hit = false;
+      uiManager.KLML.forEach((info: any) => {
+        if (hit || !info) return;
+        const name = String(info.name || "");
+        if (chestBlockedViewName(name)) hit = true;
+        else if (!allowReward && (name === "RewardDisplayView" || name === "Modal_RewardDisplayView")) hit = true;
+      });
+      return hit;
     }
+    // 兜底：管理器还没拿到时只扫一遍，同时检查阻挡界面和奖励弹窗
     const cc = w.cc;
     const scene = cc && cc.director && cc.director.getScene && cc.director.getScene();
     if (!scene) return false;
-    let uiManager: any = null;
-    let nodeHit = false;
     const stack: any[] = [scene];
     let guard = 0;
     while (stack.length && guard < 8000) {
       guard += 1;
       const n = stack.pop();
       if (!n || n.activeInHierarchy === false) continue;
-      if (!nodeHit && chestBlockedViewName(String(n.name || ""))) nodeHit = true;
-      if (!uiManager) {
-        const comps = n._components || [];
-        for (let i = 0; i < comps.length; i += 1) {
-          const c = comps[i];
-          if (c && c.KLML instanceof Map && typeof c.KTGX === "function") {
-            uiManager = c;
-            break;
-          }
-        }
-      }
+      const name = String(n.name || "");
+      if (chestBlockedViewName(name)) return true;
+      if (!allowReward && (name === "RewardDisplayView" || name === "Modal_RewardDisplayView")) return true;
       const kids = n.children || [];
       for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
     }
-    // 优先按 UI 管理器当前真正打开的视图列表判断，避免把预加载/缓存的界面误判成打开
-    if (uiManager && uiManager.KLML instanceof Map) {
-      let hit = false;
-      uiManager.KLML.forEach((info: any) => {
-        if (info && chestBlockedViewName(String(info.name || ""))) hit = true;
-      });
-      return hit;
-    }
-    return nodeHit;
   } catch (_) {
     /* ignore */
   }
