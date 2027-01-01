@@ -358,6 +358,8 @@ const chest = {
   funcUntil: 0,
   closeUntil: 0,
   rewardBase: null as any[] | null,
+  rewardQuietAt: 0,
+  rewardArmedUntil: 0,
   move: null as any,
 };
 
@@ -404,6 +406,8 @@ function ensureChestScope(ctx: any) {
   chest.scope = key;
   chest.closeUntil = 0;
   chest.rewardBase = null;
+  chest.rewardQuietAt = 0;
+  chest.rewardArmedUntil = 0;
   chest.done = Object.create(null);
   chest.retry = Object.create(null);
   chest.fails = Object.create(null);
@@ -855,25 +859,72 @@ function chestPopupBaseNodes(): any[] {
   }
 }
 
-/** 开箱后给奖励弹窗留出关闭窗口；顺带处理弹窗出现比回包稍晚的情况。 */
+/** 开箱成功后登记一段奖励弹窗清理窗口，双倍领取可能连续弹出两次奖励界面。 */
+function armChestReward(rewardBase: any[]): void {
+  chest.rewardBase = rewardBase;
+  chest.closeUntil = now() + 9000;
+  // 回包和首个弹窗之间可能有网络/展示延迟，先等待一段时间再判定“没有弹窗”。
+  chest.rewardQuietAt = now() + 2500;
+  // 双倍领取的第二次奖励界面可能在第一次关闭后延迟出现，保留一段尾部观察时间。
+  chest.rewardArmedUntil = now() + 15000;
+}
+
+/** 是否仍有开箱后新出现、尚未关闭的奖励/提示弹窗。 */
+function chestHasNewPopup(): boolean {
+  if (chestFindNode("Modal_RewardDisplayView", true) || chestFindNode("RewardDisplayView", true)) return true;
+  const popup = chestFindNode("Popup", true);
+  if (!popup) return false;
+  const base = chest.rewardBase || [];
+  const skip: Record<string, boolean> = {
+    TopView: true,
+    SaveArea: true,
+    FunctionChestPreviewView: true,
+    RewardDisplayView: true,
+    Modal_RewardDisplayView: true,
+  };
+  const views = popup.children || [];
+  for (let i = 0; i < views.length; i += 1) {
+    const view = views[i];
+    if (!view || !view.activeInHierarchy) continue;
+    if (base.indexOf(view) >= 0) continue;
+    if (skip[String(view.name || "")]) continue;
+    return true;
+  }
+  return false;
+}
+
+/** 开箱后给奖励弹窗留出关闭窗口；连续弹窗（双倍领取）逐个关闭，确认清空后再继续开下一个箱子。 */
 function tickChestReward(info: any): boolean {
   const ts = now();
   if (ts >= chest.closeUntil) {
     if (chest.closeUntil) {
       chest.closeUntil = 0;
-      chest.rewardBase = null;
+      chest.rewardQuietAt = 0;
     }
     return false;
   }
   // 背包/分解/确认框打开时绝不点任何弹窗按钮
   if (chestOtherUiOpen(true)) {
     chest.closeUntil = 0;
-    chest.rewardBase = null;
+    chest.rewardQuietAt = 0;
     return false;
   }
-  if (!chest.funcBusy && chestCloseRewardPopup(info)) {
-    chest.closeUntil = now() + 300;
-    chest.rewardBase = null;
+  if (!chest.funcBusy) {
+    if (chestCloseRewardPopup(info)) {
+      // 第一次关闭后继续保持观察，双倍领取的第二次界面可能在关闭后立刻出现。
+      chest.rewardQuietAt = now() + 1500;
+      return true;
+    }
+    if (chest.rewardQuietAt && ts >= chest.rewardQuietAt) {
+      if (!chestHasNewPopup()) {
+        // 结束连续关闭等待，但保留尾部的延迟双倍弹窗兜底观察。
+        chest.closeUntil = 0;
+        chest.rewardQuietAt = 0;
+        return false;
+      }
+      // 还有新弹窗但当前帧没点到（动画/按钮尚未就绪），稍后继续尝试。
+      chest.rewardQuietAt = ts + 400;
+    }
   }
   return now() < chest.closeUntil;
 }
@@ -923,8 +974,7 @@ function tickFunctionChest(service: any, info: any): boolean {
         chest.count += 1;
         chest.reason = (doubled ? "已双倍领取宝箱（" : "已领取宝箱（") + chest.count + " 次）";
         chest.funcBusy = false;
-        chest.rewardBase = rewardBase;
-        chest.closeUntil = now() + 2500;
+        armChestReward(rewardBase);
         pushState();
       })
       .catch((cause) => {
@@ -992,6 +1042,20 @@ function tickChest() {
     chestStopMove();
     return;
   }
+  // 双倍领取的第二个奖励页可能比第一页晚很多才弹出；尾部观察期内出现就继续关闭。
+  const rewardTs = now();
+  if (chest.rewardArmedUntil && rewardTs >= chest.rewardArmedUntil) {
+    chest.rewardArmedUntil = 0;
+    chest.rewardBase = null;
+  }
+  if (chest.rewardArmedUntil && !chest.funcBusy && !chestOtherUiOpen(true)) {
+    if (chestCloseRewardPopup(info)) {
+      chest.closeUntil = rewardTs + 1500;
+      chest.rewardQuietAt = rewardTs + 1500;
+      chestStopMove();
+      return;
+    }
+  }
   if (chestOtherUiOpen(false)) {
     chestStopMove();
     chest.reason = "检测到背包/分解等界面，已暂停自动宝箱";
@@ -1042,10 +1106,7 @@ function tickChest() {
               if (code === null) chest.reason = "已尝试开启宝箱（" + chest.count + " 次）";
               else if (code === 0) chest.reason = "已开启宝箱（" + chest.count + " 次）";
               else chest.reason = "开宝箱失败：错误码 " + code;
-              if (code === null || code === 0) {
-                chest.rewardBase = rewardBase;
-                chest.closeUntil = now() + 2500;
-              }
+              if (code === null || code === 0) armChestReward(rewardBase);
               pushState();
             }, (cause: unknown) => {
               chest.reason = "开宝箱失败：" + msgOf(cause);
@@ -1170,10 +1231,7 @@ function tickChest() {
           chest.retry[target.pklj] = now() + 60000;
           chest.reason = "开宝箱失败：错误码 " + code;
         }
-        if (code === null || code === 0) {
-          chest.rewardBase = normalRewardBase;
-          chest.closeUntil = now() + 2500;
-        }
+        if (code === null || code === 0) armChestReward(normalRewardBase);
         pushState();
       }, (cause: unknown) => {
         delete chest.done[target.pklj];
@@ -1474,8 +1532,10 @@ const GAP_MODES: Record<string, [number, number]> = {
 const RED_SEEN_MAX = 600;
 const RED_SCAN_MSG = 100;
 const CLAIM_QUEUE_MAX = 64;
-const CLAIM_TIMEOUT_MS = 2000;
+const CLAIM_TIMEOUT_MS = 3000;
 const CLAIM_TOOFAST_BACKOFF_MS = 300;
+const CLAIM_MAX_ATTEMPTS = 5;
+const CLAIM_RETRY_MS = 450;
 
 const red = {
   enabled: false,
@@ -1486,6 +1546,8 @@ const red = {
   channels: { world: true, cross: true, guild: true },
   seen: Object.create(null) as Record<string, number>,
   claims: Object.create(null) as Record<string, any>,
+  attempts: Object.create(null) as Record<string, number>,
+  retryAt: Object.create(null) as Record<string, number>,
   infos: Object.create(null) as Record<string, any>,
   chanOf: Object.create(null) as Record<string, string>,
   queue: [] as Array<{ info: any; id: string; fromEvent: boolean; urgent: boolean }>,
@@ -1591,6 +1653,8 @@ function rollRedDay() {
     red.exactCount = 0;
     red.credited = Object.create(null);
     red.seen = Object.create(null);
+    red.attempts = Object.create(null);
+    red.retryAt = Object.create(null);
     red.greenSeen = greenBalance();
     saveRedDay();
   }
@@ -1960,16 +2024,6 @@ function packetId(info: any): string {
   return value === undefined || value === null ? "" : String(value);
 }
 
-function redChannelKind(raw: any): string {
-  const rawText = String(raw === undefined || raw === null ? "" : raw).trim();
-  if (!rawText || rawText.length > 48) return "";
-  const text = rawText.toLowerCase();
-  if (text === "cross" || text.indexOf("cross_") === 0 || text.indexOf("cross_v") === 0 || text.indexOf("kuafu") === 0 || text === "跨服") return "cross";
-  if (text === "guild" || text.indexOf("guild_") === 0 || text.indexOf("gonghui") === 0 || text.indexOf("union_") === 0 || text === "公会") return "guild";
-  if (text === "world" || text.indexOf("world_") === 0 || text.indexOf("shijie") === 0 || text === "世界") return "world";
-  return "";
-}
-
 function redKindFromObject(obj: any): string {
   if (!obj || typeof obj !== "object") return "";
   try {
@@ -1987,13 +2041,31 @@ function redKindFromObject(obj: any): string {
   return "";
 }
 
+function redChannelKind(raw: any): string {
+  const rawText = String(raw === undefined || raw === null ? "" : raw).trim();
+  if (!rawText || rawText.length > 48) return "";
+  // 游戏协议里的频道枚举：0=世界，1=公会，2=跨服（Group）。
+  if (/^\d+$/.test(rawText)) {
+    const num = Number(rawText);
+    if (num === 0) return "world";
+    if (num === 1) return "guild";
+    if (num === 2) return "cross";
+    return "";
+  }
+  const text = rawText.toLowerCase();
+  if (text === "cross" || text.indexOf("cross_") === 0 || text.indexOf("cross_v") === 0 || text.indexOf("kuafu") === 0 || text === "跨服" || text === "group") return "cross";
+  if (text === "guild" || text.indexOf("guild_") === 0 || text.indexOf("gonghui") === 0 || text.indexOf("union_") === 0 || text === "公会") return "guild";
+  if (text === "world" || text.indexOf("world_") === 0 || text.indexOf("shijie") === 0 || text === "世界") return "world";
+  return "";
+}
+
 function packetChannelKind(info: any): string {
   try {
     const fields = (red.ctx && red.ctx.redCfg && red.ctx.redCfg.fields) || {};
     let kind = "";
     if (fields.channel && info) {
       const raw = info[fields.channel];
-      if (typeof raw === "string") kind = redChannelKind(raw);
+      if (typeof raw === "string" || typeof raw === "number") kind = redChannelKind(raw);
     }
     if (info) {
       const id = packetId(info);
@@ -2143,15 +2215,8 @@ function noteRedTooFast() {
 }
 
 function redAtDailyLimit(): boolean {
-  if (!red.ctx || !red.ctx.limitFields || !red.ctx.limitFields.length) return false;
-  for (const key of red.ctx.limitFields) {
-    try {
-      const value = Number(red.ctx.redPacket[key]);
-      if (value === 2 || value === 3) return true;
-    } catch (_) {
-      /* ignore */
-    }
-  }
+  // 红包服务上的 LCKP/YUTP 等字段是“发红包次数/抽红包资格”状态，不是领取上限。
+  // 领取是否到上限由服务端回包决定；这里不再因为其它状态位变化而停止领取。
   return false;
 }
 
@@ -2220,10 +2285,23 @@ function claim(info: any) {
     settled = true;
     if (red.claims[id] === finish) delete red.claims[id];
     red.pending = Math.max(0, red.pending - 1);
-    if (ok) success();
-    else {
-      red.seen[id] = -1;
+    if (ok) {
+      delete red.attempts[id];
+      delete red.retryAt[id];
+      success();
+    } else {
       red.lastCode = Number(code) || 0;
+      const tries = (Number(red.attempts[id]) || 0) + 1;
+      red.attempts[id] = tries;
+      if (tries < CLAIM_MAX_ATTEMPTS) {
+        // 跨服红包可能因为并发太快/网络超时短暂失败，给一次重试机会，不要永久标记跳过。
+        delete red.seen[id];
+        red.retryAt[id] = now() + (Number(code) === 303005 ? CLAIM_TOOFAST_BACKOFF_MS + 150 : CLAIM_RETRY_MS);
+      } else {
+        delete red.attempts[id];
+        delete red.retryAt[id];
+        red.seen[id] = -1;
+      }
     }
     schedulePump(0);
   };
@@ -2429,6 +2507,8 @@ function requestClaim(info: any, fromEvent: boolean, urgent = false) {
   const id = packetId(info);
   if (!id) return false;
   if (red.seen[id] !== undefined || red.claims[id]) return false;
+  const retryAt = Number(red.retryAt[id]) || 0;
+  if (retryAt && now() < retryAt) return false;
   if (red.queue.some((item) => item.id === id)) return false;
   if (red.queue.length >= CLAIM_QUEUE_MAX) return false;
   const item = { info, id, fromEvent, urgent };
@@ -2498,6 +2578,14 @@ function pumpClaims() {
   if (red.queue.length) {
     const nextAt = Math.max(red.nextClaimAt || 0, red.tooFastUntil || 0);
     schedulePump(Math.max(5, nextAt - now()));
+  } else {
+    // 失败的包会在 retryAt 到期后由下一次轮询重新入队，这里补一个定时确保不会干等。
+    let nextRetry = 0;
+    for (const id of Object.keys(red.retryAt)) {
+      const at = Number(red.retryAt[id]) || 0;
+      if (at > now() && (!nextRetry || at < nextRetry)) nextRetry = at;
+    }
+    if (nextRetry) schedulePump(Math.max(20, nextRetry - now()));
   }
 }
 
@@ -2612,6 +2700,8 @@ function claimPacketNow(info: any): boolean {
   if (!packet || !redChannelAllowed(packet) || redAtDailyLimit()) return false;
   const id = packetId(packet);
   if (!id || red.seen[id] !== undefined || red.claims[id]) return false;
+  const retryAt = Number(red.retryAt[id]) || 0;
+  if (retryAt && now() < retryAt) return false;
   let status = -1;
   try {
     status = Number(red.ctx.redPacket[red.ctx.redCfg.status](packet));
@@ -2714,6 +2804,8 @@ function stopRedEvents() {
   }
   red.receiveHooked = false;
   red.claims = Object.create(null);
+  red.attempts = Object.create(null);
+  red.retryAt = Object.create(null);
   red.pending = 0;
   if (red.pumpTimer) {
     clearTimeout(red.pumpTimer);
@@ -2901,6 +2993,8 @@ function enableRed() {
     installRedHooks();
     loadRedDay();
     red.seen = Object.create(null);
+    red.attempts = Object.create(null);
+    red.retryAt = Object.create(null);
     red.greenSeen = greenBalance();
     // 老版本按余额增量算出的绿钻可能虚高，开启时用领取记录重算今天
     try {
@@ -3076,6 +3170,122 @@ function clampNum(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, Math.round(value * 10) / 10));
 }
 
+/* ============================== 跨服聊天刷新（规避游戏 100 条后不追加） ============================== */
+
+const crossChatWatch: { view: any; last: any; len: number; scanAt: number } = {
+  view: null,
+  last: null,
+  len: -1,
+  scanAt: 0,
+};
+let crossChatTimer = 0;
+
+function refreshCrossChat(): void {
+  try {
+    const cc = w.cc;
+    if (!cc || !cc.director || typeof cc.director.getScene !== "function") return;
+    const scene = cc.director.getScene();
+    if (!scene) return;
+    const ts = now();
+    let view = crossChatWatch.view;
+    if (view && (view.isValid === false || !view.node || view.node.activeInHierarchy === false)) {
+      crossChatWatch.view = null;
+      crossChatWatch.last = null;
+      crossChatWatch.len = -1;
+      view = null;
+    }
+    if (!view) {
+      // 聊天面板没打开时不必每 300ms 全场景遍历，限制到 800ms 扫一次。
+      if (ts < crossChatWatch.scanAt) return;
+      crossChatWatch.scanAt = ts + 800;
+      const stack: any[] = [scene];
+      while (stack.length) {
+        const n = stack.pop();
+        if (!n) continue;
+        const name = String(n.name || "");
+        if (/^ChatView - /.test(name) && n.activeInHierarchy) {
+          const comps = n.components || n._components || [];
+          for (let ci = 0; ci < comps.length; ci += 1) {
+            const c = comps[ci];
+            try {
+              const listFn = c && (c.RZOW || c.EYGX);
+              const refreshFn = c && (c.PWKI || c.YWIY);
+              if (typeof listFn !== "function" || typeof refreshFn !== "function") continue;
+              const tag = String(c.WKJT || c.TCZI || "").toLowerCase();
+              const isCross = tag.indexOf("cross") >= 0 || Number(c.TCZI) === 1 || name === "ChatView - 1";
+              if (!isCross) continue;
+              view = c;
+              crossChatWatch.view = c;
+              crossChatWatch.last = null;
+              crossChatWatch.len = -1;
+              break;
+            } catch (_) {
+              /* ignore */
+            }
+          }
+        }
+        if (view) break;
+        const kids = n.children || [];
+        for (let i = 0; i < kids.length; i += 1) stack.push(kids[i]);
+      }
+    }
+    if (!view) return;
+    // 当前版本 ChatView：EYGX() 取频道消息列表，YWIY() 清空并重插整个列表。
+    // 游戏自身在列表达到 100 条上限后只追加不刷新，会卡到重开窗口或自己发消息才更新。
+    const listFn = view.RZOW || view.EYGX;
+    const refreshFn = view.PWKI || view.YWIY;
+    let list: any[] = [];
+    try {
+      list = listFn.call(view) || [];
+    } catch (_) {
+      return;
+    }
+    const last = list.length ? list[list.length - 1] : null;
+    if (crossChatWatch.last === null && crossChatWatch.len < 0) {
+      crossChatWatch.last = last;
+      crossChatWatch.len = list.length;
+      return;
+    }
+    if (last !== crossChatWatch.last || list.length !== crossChatWatch.len) {
+      crossChatWatch.last = last;
+      crossChatWatch.len = list.length;
+      try {
+        refreshFn.call(view);
+      } catch (_) {
+        /* ignore */
+      }
+    }
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+function startCrossChatWatch(): void {
+  if (crossChatTimer) return;
+  crossChatWatch.view = null;
+  crossChatWatch.last = null;
+  crossChatWatch.len = -1;
+  crossChatWatch.scanAt = 0;
+  crossChatTimer = window.setInterval(() => {
+    try {
+      refreshCrossChat();
+    } catch (_) {
+      /* ignore */
+    }
+  }, 300);
+}
+
+function stopCrossChatWatch(): void {
+  if (crossChatTimer) {
+    clearInterval(crossChatTimer);
+    crossChatTimer = 0;
+  }
+  crossChatWatch.view = null;
+  crossChatWatch.last = null;
+  crossChatWatch.len = -1;
+  crossChatWatch.scanAt = 0;
+}
+
 function dispose(): void {
   stopMap();
   chest.enabled = false;
@@ -3085,6 +3295,7 @@ function dispose(): void {
   autoDis.busy = false;
   stopAutoDisTimer();
   disableRed();
+  stopCrossChatWatch();
 }
 
 function bootstrap(): void {
@@ -3118,6 +3329,7 @@ function bootstrap(): void {
   } catch (_) {
     pushState(true);
   }
+  startCrossChatWatch();
   window.setInterval(() => {
     try {
       pushState();

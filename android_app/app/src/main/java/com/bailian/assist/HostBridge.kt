@@ -31,10 +31,10 @@ object HostBridge {
         """{"available":false,"enabled":false,"mode":"tp","delayMs":0,"scanMs":100,"memkMs":500,"cooldownMs":200,"count":0,"deadCount":0,"busy":false,"phase":"","reason":"快速复活尚未开启","lastResult":"","confirmAt":null,"build":"","error":""}"""
     )
     var tools = JSONObject(
-        """{"fog":{"enabled":false,"reason":"迷雾尚未解锁","hidden":0},"clickTp":{"enabled":false,"reason":"鼠标瞬移已关闭","error":"","count":0,"last":null}}"""
+        """{"fog":{"enabled":false,"reason":"迷雾尚未解锁","hidden":0},"clickTp":{"enabled":false,"reason":"鼠标瞬移已关闭","error":"","count":0,"last":null},"dodge":{"enabled":false,"reason":"瞬移躲技能已关闭","error":"","count":0,"last":null}}"""
     )
     var features = JSONObject(
-        """{"map":{"mob":{"enabled":false,"seconds":1,"reason":"已关闭"},"boss":{"enabled":false,"seconds":3,"reason":"已关闭"},"entering":false,"kills":{"mob":0,"boss":0}},"chest":{"enabled":false,"count":0,"busy":false,"reason":"已关闭"},"red":{"enabled":false,"gapMode":"100-200","channels":{"world":true,"cross":true,"guild":true},"today":0,"green":0,"pending":0,"event":false,"reason":"已关闭","role":""}}"""
+        """{"map":{"mob":{"enabled":false,"seconds":1,"reason":"已关闭"},"boss":{"enabled":false,"seconds":3,"reason":"已关闭"},"entering":false,"kills":{"mob":0,"boss":0}},"chest":{"enabled":false,"count":0,"busy":false,"reason":"已关闭"},"autoDismantle":{"enabled":false,"maxLevel":105,"maxQuality":5,"busy":false,"applied":false,"action":"已关闭","error":""},"red":{"enabled":false,"gapMode":"100-200","channels":{"world":true,"cross":true,"guild":true},"today":0,"green":0,"pending":0,"event":false,"reason":"已关闭","role":""}}"""
     )
     var fastfarm = JSONObject(
         """{"running":false,"action":"尚未开始","error":"","stopReason":"","selected":[],"kills":0,"gold":null,"earned":0,"elapsedSec":0,"goldRate":0,"build":""}"""
@@ -50,9 +50,9 @@ object HostBridge {
     var reviveConfig = JSONObject(
         """{"enabled":false,"mode":"tp","delayMs":0,"scanMs":100,"memkMs":500,"cooldownMs":200}"""
     )
-    var toolsConfig = JSONObject("""{"fogEnabled":false,"clickTpEnabled":false}""")
+    var toolsConfig = JSONObject("""{"fogEnabled":false,"clickTpEnabled":false,"dodgeSkillEnabled":false}""")
     var featuresConfig = JSONObject(
-        """{"mobEnabled":false,"mobSeconds":1,"bossEnabled":false,"bossSeconds":3,"chestEnabled":false,"redEnabled":false,"redGap":"100-200","redChannels":{"world":true,"cross":true,"guild":true}}"""
+        """{"mobEnabled":false,"mobSeconds":1,"bossEnabled":false,"bossSeconds":3,"chestEnabled":false,"autoDismantleEnabled":false,"autoDismantleMaxLevel":105,"autoDismantleMaxQuality":5,"autoDismantleIntervalMs":400,"autoDismantlePositions":[1,2,3,4,5,6],"redEnabled":false,"redGap":"100-200","redChannels":{"world":true,"cross":true,"guild":true}}"""
     )
     var trainingConfig = JSONObject("""{"enabled":false}""")
 
@@ -251,9 +251,12 @@ object HostBridge {
         revive.put("reason", "游戏窗口已关闭")
         tools.optJSONObject("fog")?.put("enabled", false)
         tools.optJSONObject("clickTp")?.put("enabled", false)
+        tools.optJSONObject("dodge")?.put("enabled", false)
         features.optJSONObject("map")?.optJSONObject("mob")?.put("enabled", false)
         features.optJSONObject("map")?.optJSONObject("boss")?.put("enabled", false)
         features.optJSONObject("chest")?.put("enabled", false)
+        features.optJSONObject("autoDismantle")?.put("enabled", false)
+        features.optJSONObject("autoDismantle")?.put("busy", false)
         features.optJSONObject("red")?.put("enabled", false)
         fastfarm.put("running", false)
         fastfarm.put("action", "游戏窗口已关闭")
@@ -295,6 +298,7 @@ object HostBridge {
         }
         tools.optJSONObject("fog")?.put("enabled", toolsConfig.optBoolean("fogEnabled", false))
         tools.optJSONObject("clickTp")?.put("enabled", toolsConfig.optBoolean("clickTpEnabled", false))
+        tools.optJSONObject("dodge")?.put("enabled", toolsConfig.optBoolean("dodgeSkillEnabled", false))
         emit("tools-state", tools)
         evalGame("try{window.__bailianTools&&window.__bailianTools.configure(${toolsConfig});}catch(e){}")
         return ok(tools)
@@ -311,6 +315,7 @@ object HostBridge {
         map?.optJSONObject("boss")?.put("enabled", featuresConfig.optBoolean("bossEnabled", false))
         map?.optJSONObject("boss")?.put("seconds", featuresConfig.optDouble("bossSeconds", 3.0))
         features.optJSONObject("chest")?.put("enabled", featuresConfig.optBoolean("chestEnabled", false))
+        features.optJSONObject("autoDismantle")?.put("enabled", featuresConfig.optBoolean("autoDismantleEnabled", false))
         val red = features.optJSONObject("red")
         red?.put("enabled", featuresConfig.optBoolean("redEnabled", false))
         red?.put("gapMode", featuresConfig.optString("redGap", "100-200"))

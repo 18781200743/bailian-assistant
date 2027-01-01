@@ -914,6 +914,16 @@ async function stopAll(): Promise<void> {
         training.value = v;
       }),
     ),
+    ...(status.value.gameOpen
+      ? [
+          push(
+            "清除卡图",
+            invoke<string>("clear_stuck").then((message) => {
+              stuckMessage.value = message;
+            }),
+          ),
+        ]
+      : []),
   ]);
   await refresh();
   if (errors.length) errorText.value = errors.join("；");
