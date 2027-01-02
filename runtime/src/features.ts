@@ -527,28 +527,47 @@ function chestStopMove() {
 // 场景树很大，不能每次轮询都整棵树 DFS 查找，否则会周期性卡顿。
 // 节点/UI 管理器都是常驻对象，缓存引用并用 isValid 判断是否被销毁。
 const chestNodeCache = Object.create(null) as Record<string, any>;
+// 场景中暂时找不到某节点时的扫描冷却，避免每帧整树 DFS 造成卡顿。
+const chestNodeMissAt = Object.create(null) as Record<string, number>;
+const CHEST_NODE_MISS_COOLDOWN = 120;
 
 function chestFindNode(name: string, activeOnly: boolean): any {
   try {
     const cached = chestNodeCache[name];
-    if (cached && cached.isValid !== false) {
-      return !activeOnly || cached.activeInHierarchy ? cached : null;
+    if (cached) {
+      // 游戏对象池会复用节点并改名（例如旧的 Modal_RewardDisplayView 被复用成 TasksBoardView），
+      // 所以缓存必须同时校验 isValid 和当前 name；只判断 isValid 会拿到早已改名的旧节点。
+      if (cached.isValid === false || cached.name !== name) {
+        delete chestNodeCache[name];
+      } else if (!activeOnly || cached.activeInHierarchy) {
+        return cached;
+      } else {
+        // 缓存节点还在但已隐藏：同名的新弹窗可能已经重新创建，必须重新扫描场景，
+        // 不能因为旧缓存 inactive 就永久返回 null。
+        delete chestNodeCache[name];
+      }
     }
-    if (cached) delete chestNodeCache[name];
     const cc = w.cc;
     const scene = cc && cc.director && cc.director.getScene();
     if (!scene) return null;
+    const missKey = name + (activeOnly ? "|1" : "|0");
+    const ts = now();
+    if (chestNodeMissAt[missKey] && ts - chestNodeMissAt[missKey] < CHEST_NODE_MISS_COOLDOWN) {
+      return null;
+    }
     const stack: any[] = [scene];
     while (stack.length) {
       const n = stack.pop();
       if (!n) continue;
       if (n.name === name && (!activeOnly || n.activeInHierarchy)) {
         chestNodeCache[name] = n;
+        chestNodeMissAt[missKey] = 0;
         return n;
       }
       const kids = n.children || [];
       for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
     }
+    chestNodeMissAt[missKey] = ts;
   } catch (_) {
     /* ignore */
   }
@@ -608,6 +627,37 @@ function chestBlockedViewName(name: string): boolean {
     return true;
   }
   return /^(Bag|Equip|Disment|Decompose|Dismantle)/i.test(name) && /(View|Popup)$/i.test(name);
+}
+
+/** 只检查背包/分解/确认框等真正会阻挡自动宝箱的界面（不含奖励弹窗）。 */
+function chestBlockedUiOpen(): boolean {
+  try {
+    const uiManager = chestGetUiManager();
+    if (uiManager && uiManager.KLML instanceof Map) {
+      let hit = false;
+      uiManager.KLML.forEach((info: any) => {
+        if (hit || !info) return;
+        if (chestBlockedViewName(String(info.name || ""))) hit = true;
+      });
+      return hit;
+    }
+    const cc = w.cc;
+    const scene = cc && cc.director && typeof cc.director.getScene === "function" ? cc.director.getScene() : null;
+    if (!scene) return false;
+    const stack: any[] = [scene];
+    let guard = 0;
+    while (stack.length && guard < 8000) {
+      guard += 1;
+      const n = stack.pop();
+      if (!n || n.activeInHierarchy === false) continue;
+      if (chestBlockedViewName(String(n.name || ""))) return true;
+      const kids = n.children || [];
+      for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+    }
+  } catch (_) {
+    /* ignore */
+  }
+  return false;
 }
 
 /** 检测背包/装备分解/确认弹窗等其它界面是否打开；打开时自动宝箱必须暂停，避免误点其它按钮。 */
@@ -699,9 +749,38 @@ function chestFindButton(fc: any, info: any): any {
   return null;
 }
 
+/** 奖励界面是否仍在 UI 管理器里处于打开状态；已经移除但节点还在播关闭动画时不能再重复点击。 */
+function chestRewardUiManaged(): boolean {
+  try {
+    const uiManager = chestGetUiManager();
+    if (uiManager && uiManager.KLML instanceof Map) {
+      let open = false;
+      uiManager.KLML.forEach((entry: any) => {
+        if (open || !entry) return;
+        const name = String(entry.name || "");
+        const assetPath = String(entry.assetPath || "");
+        if (
+          name === "RewardDisplayView"
+          || name === "Modal_RewardDisplayView"
+          || /(RewardDisplayView|Modal_RewardDisplayView)$/.test(assetPath)
+        ) {
+          open = true;
+        }
+      });
+      return open;
+    }
+  } catch (_) {
+    /* fall through */
+  }
+  return true;
+}
+
 function chestCloseRewardPopup(info: any): boolean {
   const rewardCls = info.rewardView || "XQYC";
   const closeMethod = info.rewardClose || "QRBE";
+  // 游戏收到关闭后先把界面从 UI 管理器移除，再播放关闭动画；动画期间节点仍然 active。
+  // 这时绝不能继续点遮罩，否则会反复重置关闭流程，界面永远卡在屏幕上。
+  if (!chestRewardUiManaged()) return false;
   const modal = chestFindNode("Modal_RewardDisplayView", true);
   if (modal) {
     const comps = modal._components || [];
@@ -866,7 +945,7 @@ function armChestReward(rewardBase: any[]): void {
   // 回包和首个弹窗之间可能有网络/展示延迟，先等待一段时间再判定“没有弹窗”。
   chest.rewardQuietAt = now() + 2500;
   // 双倍领取的第二次奖励界面可能在第一次关闭后延迟出现，保留一段尾部观察时间。
-  chest.rewardArmedUntil = now() + 15000;
+  chest.rewardArmedUntil = now() + 30000;
 }
 
 /** 是否仍有开箱后新出现、尚未关闭的奖励/提示弹窗。 */
@@ -1057,6 +1136,18 @@ function tickChest() {
     }
   }
   if (chestOtherUiOpen(false)) {
+    // 如果只是奖励界面还留在屏幕上（包括双倍领取延迟弹窗），继续关闭它，不能永久暂停。
+    if (!chestBlockedUiOpen() && !chest.funcBusy) {
+      if (chestCloseRewardPopup(info)) {
+        chest.closeUntil = rewardTs + 1500;
+        chest.rewardQuietAt = rewardTs + 1500;
+        chest.rewardArmedUntil = Math.max(chest.rewardArmedUntil, rewardTs + 15000);
+        chest.reason = "正在关闭奖励弹窗，继续自动开宝箱…";
+        chestStopMove();
+        pushState();
+        return;
+      }
+    }
     chestStopMove();
     chest.reason = "检测到背包/分解等界面，已暂停自动宝箱";
     return;
@@ -1536,6 +1627,7 @@ const CLAIM_TIMEOUT_MS = 3000;
 const CLAIM_TOOFAST_BACKOFF_MS = 300;
 const CLAIM_MAX_ATTEMPTS = 5;
 const CLAIM_RETRY_MS = 450;
+const RED_LIMIT_MSG = "今日红包已达上限，等待次日恢复";
 
 const red = {
   enabled: false,
@@ -1895,6 +1987,11 @@ function redEventApi(svc: any, bus: any) {
   const redCfg = map.redPacket || {};
   const hubCfg = map.hub || {};
   const out = { sub: String(redCfg.subscribe || ""), unsub: String(redCfg.unsubscribe || ""), add: 0, open: 0, cache: "", limits: [] as string[] };
+  if (Array.isArray(redCfg.limitFields)) {
+    for (const key of redCfg.limitFields) {
+      if (typeof key === "string" && key && out.limits.indexOf(key) < 0) out.limits.push(key);
+    }
+  }
   const enums = hubCfg.events ? serviceExport(hubCfg.events) : null;
   const enumId = (name: string) => {
     if (!enums) return 0;
@@ -2215,9 +2312,25 @@ function noteRedTooFast() {
 }
 
 function redAtDailyLimit(): boolean {
-  // 红包服务上的 LCKP/YUTP 等字段是“发红包次数/抽红包资格”状态，不是领取上限。
-  // 领取是否到上限由服务端回包决定；这里不再因为其它状态位变化而停止领取。
+  const ctx = red.ctx;
+  if (!ctx || !ctx.limitFields || !ctx.limitFields.length) return false;
+  for (const key of ctx.limitFields) {
+    try {
+      const value = Number(ctx.redPacket[key]);
+      // XMRC 枚举：1=可领取；2/3=次数或数量已达上限。
+      if (value === 2 || value === 3) return true;
+    } catch (_) {
+      /* ignore */
+    }
+  }
   return false;
+}
+
+function noteRedAtDailyLimit(): void {
+  if (red.reason !== RED_LIMIT_MSG) {
+    red.reason = RED_LIMIT_MSG;
+    pushState(true);
+  }
 }
 
 function claim(info: any) {
@@ -2503,7 +2616,11 @@ function reconcileRedDay(): number {
 }
 
 function requestClaim(info: any, fromEvent: boolean, urgent = false) {
-  if (!red.enabled || !redChannelAllowed(info) || redAtDailyLimit()) return false;
+  if (!red.enabled || !redChannelAllowed(info)) return false;
+  if (redAtDailyLimit()) {
+    noteRedAtDailyLimit();
+    return false;
+  }
   const id = packetId(info);
   if (!id) return false;
   if (red.seen[id] !== undefined || red.claims[id]) return false;
@@ -2534,6 +2651,11 @@ function pumpClaims() {
   if (!red.enabled) return;
   if (!red.queue.length) return;
   const nowMs = now();
+  if (redAtDailyLimit()) {
+    noteRedAtDailyLimit();
+    red.queue.length = 0;
+    return;
+  }
   if (red.pending >= 1) {
     schedulePump(20);
     return;
@@ -2697,7 +2819,11 @@ function scanRedCache(): number {
 function claimPacketNow(info: any): boolean {
   if (!red.enabled || !red.ctx) return false;
   const packet = redValidPacket(info);
-  if (!packet || !redChannelAllowed(packet) || redAtDailyLimit()) return false;
+  if (!packet || !redChannelAllowed(packet)) return false;
+  if (redAtDailyLimit()) {
+    noteRedAtDailyLimit();
+    return false;
+  }
   const id = packetId(packet);
   if (!id || red.seen[id] !== undefined || red.claims[id]) return false;
   const retryAt = Number(red.retryAt[id]) || 0;
@@ -2728,8 +2854,11 @@ function tickRed(force: boolean) {
   }
   if (red.greenUntil && now() < red.greenUntil) syncGreen();
   if (redAtDailyLimit()) {
-    red.reason = "今日红包已达上限，等待次日恢复";
+    noteRedAtDailyLimit();
     return;
+  }
+  if (red.reason === RED_LIMIT_MSG) {
+    red.reason = `今日已领 ${red.today} 个红包 · ${redGreenValue()} 绿钻`;
   }
   if (force) {
     try {

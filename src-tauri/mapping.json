@@ -2716,7 +2716,12 @@
         "response": {
           "wrapper": "QPPH",
           "code": "DCBG"
-        }
+        },
+        "limitFields": [
+          "FIOA",
+          "LCKP",
+          "YUTP"
+        ]
       },
       "chat": {
         "service": "INHE",
